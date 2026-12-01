@@ -20,8 +20,10 @@ type Writer interface {
 // WriterFromIO upgrades a plain io.Writer to a Writer. If w already
 // implements Writer, it is returned as-is — no wrapping overhead.
 // Otherwise, the wrapper discovers Flush and Sync capabilities from
-// the underlying type:
-//   - Sync calls w.Sync() if available (e.g. *os.File)
+// the underlying type, without calling them:
+//   - Sync calls w.Sync() if available (e.g. *os.File); EINVAL and
+//     ENOTSUP from it, which mean the file (a pipe, a socket) cannot be
+//     synced, are reported as success
 //   - Flush calls w.Flush() if available (e.g. *bufio.Writer)
 //   - Missing methods become no-ops
 func WriterFromIO(w io.Writer) Writer {
@@ -52,10 +54,25 @@ func (w ioWriter) Flush() error {
 }
 
 func (w ioWriter) Sync() error {
-	if w.syncer != nil {
-		return w.syncer.Sync()
+	if w.syncer == nil {
+		return nil
 	}
-	return nil
+	err := w.syncer.Sync()
+	if syncUnsupported(err) {
+		return nil
+	}
+	return err
+}
+
+// syncUnsupported reports whether err says only that the file cannot be
+// synced: EINVAL or ENOTSUP, bare or as the sole cause of an
+// *os.PathError. An error that carries anything else, such as one joined
+// with EIO, is a real failure.
+func syncUnsupported(err error) bool {
+	if pathErr, ok := err.(*os.PathError); ok {
+		err = pathErr.Err
+	}
+	return err == syscall.EINVAL || err == syscall.ENOTSUP
 }
 
 func asFlusher(w io.Writer) flusher {
@@ -66,21 +83,8 @@ func asFlusher(w io.Writer) flusher {
 }
 
 func asSyncer(w io.Writer) syncer {
-	s, ok := w.(syncer)
-	if !ok {
-		return nil
+	if s, ok := w.(syncer); ok {
+		return s
 	}
-	// Probe: if Sync fails with EINVAL or ENOTSUP the writer is bound
-	// to a special file (pipe, socket) that doesn't support fsync.
-	// Disable future syncs.
-	if err := s.Sync(); err != nil {
-		if pathErr, ok := err.(*os.PathError); ok {
-			if errno, ok := pathErr.Err.(syscall.Errno); ok {
-				if errno == syscall.EINVAL || errno == syscall.ENOTSUP {
-					return nil
-				}
-			}
-		}
-	}
-	return s
+	return nil
 }
