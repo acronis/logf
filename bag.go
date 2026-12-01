@@ -2,7 +2,10 @@ package logf
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
+	"time"
+	"unsafe"
 )
 
 // maxCacheSlots is the maximum number of encoder cache slots per Bag.
@@ -37,9 +40,9 @@ func AllocEncoderSlot() int {
 }
 
 // Bag is an immutable, goroutine-safe linked list of Fields — the backbone
-// of logf's zero-copy field accumulation. Every call to With or WithGroup
-// creates a new node pointing to the parent in O(1) time with no field
-// copies. The encoder walks the chain at encoding time, and results are
+// of logf's field accumulation. Every call to With or WithGroup creates a
+// new node pointing to the parent; only the new fields are copied, never
+// the parent's. The encoder walks the chain at encoding time, and results are
 // cached per encoder so repeated encoding of the same Bag is essentially
 // free.
 type Bag struct {
@@ -52,15 +55,115 @@ type Bag struct {
 // NewBag creates a root Bag node with the given fields. Most of the time
 // you will not call this directly — Logger.With and logf.With handle Bag
 // creation for you.
+//
+// The Bag keeps its own copy of fs and of the slice and byte data the
+// fields refer to (Bytes, ByteString, Strings, Ints, Ints64, Floats64,
+// Durations, Group), so the caller may reuse them afterwards. Values
+// behind Any, Object, Array and Error fields are not copied.
 func NewBag(fs ...Field) *Bag {
-	return &Bag{fields: fs}
+	return newBag(nil, fs)
 }
 
 // With returns a new Bag that includes the given additional fields. The
 // original Bag is not modified — the new node simply points to the parent.
-// O(1) time, zero copies.
+// The fields are copied the same way as in NewBag.
 func (b *Bag) With(fs ...Field) *Bag {
-	return &Bag{fields: fs, parent: b}
+	return newBag(b, fs)
+}
+
+// newBag returns a Bag node holding a copy of fs. For the usual small
+// field counts the node and the copy share one allocation.
+func newBag(parent *Bag, fs []Field) *Bag {
+	var b *Bag
+	switch len(fs) {
+	case 0:
+		return &Bag{parent: parent}
+	case 1:
+		b = newBagWithArray[[1]Field](1)
+	case 2:
+		b = newBagWithArray[[2]Field](2)
+	case 3:
+		b = newBagWithArray[[3]Field](3)
+	case 4:
+		b = newBagWithArray[[4]Field](4)
+	case 5:
+		b = newBagWithArray[[5]Field](5)
+	case 6:
+		b = newBagWithArray[[6]Field](6)
+	case 7:
+		b = newBagWithArray[[7]Field](7)
+	case 8:
+		b = newBagWithArray[[8]Field](8)
+	default:
+		b = &Bag{fields: make([]Field, len(fs))}
+	}
+	b.parent = parent
+	copy(b.fields, fs)
+	for i := range b.fields {
+		f := &b.fields[i]
+		// Scalars and plain strings (no ByteString marker in Any) need no copy.
+		if f.Type >= FieldTypeBytes && (f.Type != FieldTypeBytesToString || f.Any != nil) {
+			*f = ownField(*f)
+		}
+	}
+	return b
+}
+
+// newBagWithArray allocates a Bag node together with storage for n
+// fields; A must be [n]Field.
+func newBagWithArray[A any](n int) *Bag {
+	node := new(struct {
+		b Bag
+		f A
+	})
+	node.b.fields = unsafe.Slice((*Field)(unsafe.Pointer(&node.f)), n)
+	return &node.b
+}
+
+// ownFields returns a copy of fs that shares no memory with the caller.
+func ownFields(fs []Field) []Field {
+	if len(fs) == 0 {
+		return nil
+	}
+	out := make([]Field, len(fs))
+	for i := range fs {
+		out[i] = ownField(fs[i])
+	}
+	return out
+}
+
+// ownField returns f with the slice or byte data it points to copied.
+func ownField(f Field) Field {
+	switch f.Type {
+	case FieldTypeBytes:
+		f.Ptr = copyData[byte](f.Ptr, f.Val)
+	case FieldTypeBytesToString:
+		// Only ByteString points into mutable memory; strings are immutable.
+		if _, ok := f.Any.(byteStringMarker); ok {
+			f.Ptr = copyData[byte](f.Ptr, f.Val)
+		}
+	case FieldTypeBytesToInts64:
+		f.Ptr = copyData[int64](f.Ptr, f.Val)
+	case FieldTypeBytesToFloats64:
+		f.Ptr = copyData[float64](f.Ptr, f.Val)
+	case FieldTypeBytesToDurations:
+		f.Ptr = copyData[time.Duration](f.Ptr, f.Val)
+	case FieldTypeBytesToStrings:
+		f.Ptr = copyData[string](f.Ptr, f.Val)
+	case FieldTypeGroup:
+		if fs, ok := f.Any.([]Field); ok {
+			f.Any = ownFields(fs)
+		}
+	}
+	return f
+}
+
+// copyData copies n elements of type T starting at p.
+func copyData[T any](p unsafe.Pointer, n int64) unsafe.Pointer {
+	if p == nil || n == 0 {
+		return p
+	}
+	return unsafe.Pointer(unsafe.SliceData(slices.Clone(unsafe.Slice((*T)(p), int(n)))))
 }
 
 // WithGroup returns a new Bag that opens a named group. All fields added
@@ -83,6 +186,8 @@ func (b *Bag) Group() string {
 // Fields collects all fields across the entire Bag chain in parent-first
 // order. This allocates a new slice when the chain has more than one node,
 // so for hot-path encoding prefer walking OwnFields + Parent directly.
+// For a single-node chain the result is the Bag's own storage, and the
+// fields still point at the Bag's data: treat the result as read-only.
 func (b *Bag) Fields() []Field {
 	if b == nil {
 		return nil
@@ -109,7 +214,8 @@ func (b *Bag) Fields() []Field {
 }
 
 // OwnFields returns only the fields stored directly in this Bag node,
-// without walking up to parents. Useful for cache-aware encoding.
+// without walking up to parents. Useful for cache-aware encoding. The
+// result is the Bag's own storage: treat it as read-only.
 func (b *Bag) OwnFields() []Field {
 	if b == nil {
 		return nil

@@ -111,10 +111,13 @@ func (l *Logger) WithCallerSkip(skip int) *Logger {
 // subsequent log entry. Fields are accumulated, not replaced — so
 // calling With multiple times builds up context over time.
 func (l *Logger) With(fs ...Field) *Logger {
-	cc := l.clone()
-	cc.bag = l.bag.With(fs...)
-
-	return cc
+	return &Logger{
+		w:          l.w,
+		bag:        newBag(l.bag, fs),
+		name:       l.name,
+		addCaller:  l.addCaller,
+		callerSkip: l.callerSkip,
+	}
 }
 
 // Slog returns a *slog.Logger backed by the same Handler, fields, and

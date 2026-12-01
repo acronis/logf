@@ -48,8 +48,8 @@ Logger ──→ ContextHandler ──→ Router ──→ Encoder₁ ──→ 
 ## Bag — cached field chain
 
 `Bag` is an immutable linked list of fields. Each `With()` creates a new
-node pointing to the parent — O(1), no copies. Bags are safe to share
-across goroutines.
+node pointing to the parent and copies only the new fields. Bags are safe
+to share across goroutines.
 
 ```text
 Bag{fields:[status=200]} → Bag{group:"http"} → Bag{fields:[env=prod]} → nil

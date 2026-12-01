@@ -85,6 +85,9 @@ func Duration(k string, v time.Duration) Field {
 
 // Bytes returns a Field that carries a []byte value under the given key.
 // The bytes are base64-encoded in JSON output.
+//
+// The Field refers to v without copying it: do not modify v until the log
+// call returns. Logger.With, logf.With and NewBag take their own copy.
 func Bytes(k string, v []byte) Field {
 	return Field{Key: k, Type: FieldTypeBytes, Ptr: unsafe.Pointer(unsafe.SliceData(v)), Val: int64(len(v))}
 }
@@ -95,11 +98,17 @@ func String(k string, v string) Field {
 }
 
 // Strings returns a Field that carries a []string value under the given key.
+//
+// The Field refers to v without copying it: do not modify v until the log
+// call returns. Logger.With, logf.With and NewBag take their own copy.
 func Strings(k string, v []string) Field {
 	return Field{Key: k, Type: FieldTypeBytesToStrings, Ptr: unsafe.Pointer(unsafe.SliceData(v)), Val: int64(len(v))}
 }
 
 // Ints returns a Field that carries a []int value under the given key.
+//
+// The Field refers to v without copying it: do not modify v until the log
+// call returns. Logger.With, logf.With and NewBag take their own copy.
 func Ints(k string, v []int) Field {
 	if unsafe.Sizeof(int(0)) == unsafe.Sizeof(int64(0)) {
 		return Field{Key: k, Type: FieldTypeBytesToInts64, Ptr: unsafe.Pointer(unsafe.SliceData(v)), Val: int64(len(v))}
@@ -113,16 +122,25 @@ func Ints(k string, v []int) Field {
 }
 
 // Ints64 returns a Field that carries a []int64 value under the given key.
+//
+// The Field refers to v without copying it: do not modify v until the log
+// call returns. Logger.With, logf.With and NewBag take their own copy.
 func Ints64(k string, v []int64) Field {
 	return Field{Key: k, Type: FieldTypeBytesToInts64, Ptr: unsafe.Pointer(unsafe.SliceData(v)), Val: int64(len(v))}
 }
 
 // Floats64 returns a Field that carries a []float64 value under the given key.
+//
+// The Field refers to v without copying it: do not modify v until the log
+// call returns. Logger.With, logf.With and NewBag take their own copy.
 func Floats64(k string, v []float64) Field {
 	return Field{Key: k, Type: FieldTypeBytesToFloats64, Ptr: unsafe.Pointer(unsafe.SliceData(v)), Val: int64(len(v))}
 }
 
 // Durations returns a Field that carries a []time.Duration value under the given key.
+//
+// The Field refers to v without copying it: do not modify v until the log
+// call returns. Logger.With, logf.With and NewBag take their own copy.
 func Durations(k string, v []time.Duration) Field {
 	return Field{Key: k, Type: FieldTypeBytesToDurations, Ptr: unsafe.Pointer(unsafe.SliceData(v)), Val: int64(len(v))}
 }
@@ -212,9 +230,18 @@ func FormatterV(k string, v interface{}) Field {
 // ByteString returns a Field that interprets the []byte as a UTF-8 string
 // (not base64-encoded like Bytes). Use this when you have text data in a
 // byte slice and want it logged as a readable string.
+//
+// The Field refers to v without copying it: do not modify v until the log
+// call returns. Logger.With, logf.With and NewBag take their own copy.
 func ByteString(k string, v []byte) Field {
-	return String(k, unsafe.String(unsafe.SliceData(v), len(v)))
+	f := String(k, unsafe.String(unsafe.SliceData(v), len(v)))
+	f.Any = byteStringMarker{}
+	return f
 }
+
+// byteStringMarker tags a ByteString field, whose data the caller may
+// still modify, so that a Bag copies it.
+type byteStringMarker struct{}
 
 // Any returns a Field for an arbitrary value, picking the most efficient
 // typed representation it can via a type switch. It handles all the
