@@ -5,35 +5,61 @@ import (
 	"sync/atomic"
 )
 
-// maxCacheSlots is the maximum number of encoder cache slots per Bag.
-// Typical setup: 1 encoder (JSON to file). Two slots provide headroom
-// for a second destination (e.g., text to stderr). Encoders beyond
-// maxCacheSlots work correctly but without caching.
+// maxCacheSlots is the maximum number of encoders whose output a single
+// Bag caches. Typical setup: 1 encoder (JSON to file). Two entries provide
+// headroom for a second destination (e.g., text to stderr). Further
+// encoders encoding the same Bag work correctly but without caching.
 const maxCacheSlots = 2
 
-// bagCache holds per-encoder cached encoded bytes.
-// Allocated lazily on first cache store via Bag.StoreCache.
+// bagCacheEntry is the encoded output of one Bag node for one encoder:
+// data[:n] is the fragment, data[n:] the text encoder's group prefix
+// after it, and groups the number of groups the chain opens.
+type bagCacheEntry struct {
+	slot   int
+	data   []byte
+	n      int32
+	groups int32
+}
+
+func (e *bagCacheEntry) fragment() []byte { return e.data[:e.n] }
+
+func (e *bagCacheEntry) prefix() []byte { return e.data[e.n:] }
+
+// bagCache is an immutable snapshot of a Bag's cached encodings. Storing
+// a new entry publishes a new snapshot, so readers never see a partially
+// written entry.
 type bagCache struct {
-	slots [maxCacheSlots][]byte
+	n       int
+	entries [maxCacheSlots]bagCacheEntry
+}
+
+// find returns the entry for slot, or nil. c may be nil.
+func (c *bagCache) find(slot int) *bagCacheEntry {
+	if c == nil {
+		return nil
+	}
+	for i := 0; i < c.n; i++ {
+		if c.entries[i].slot == slot {
+			return &c.entries[i]
+		}
+	}
+	return nil
 }
 
 // nextSlot is the global counter for encoder slot allocation.
 // Slots are 1-based: 0 means "uninitialized / no caching".
-var nextSlot atomic.Int32
+var nextSlot atomic.Int64
 
 // AllocEncoderSlot returns a unique 1-based slot index for an encoder to
 // use with Bag.LoadCache and Bag.StoreCache. Call this once when you
 // create an encoder — the slot lets the Bag cache encoded bytes per
-// encoder format so repeated encoding is nearly free.
+// encoder so repeated encoding is nearly free.
 //
-// If all slots are taken, returns 0 (no caching, graceful degradation —
-// everything still works, just without the cache speedup).
+// Each Bag caches the output of at most maxCacheSlots encoders. Encoders
+// beyond that encode the Bag every time (graceful degradation — everything
+// still works, just without the cache speedup).
 func AllocEncoderSlot() int {
-	s := int(nextSlot.Add(1))
-	if s > maxCacheSlots {
-		return 0
-	}
-	return s
+	return int(nextSlot.Add(1))
 }
 
 // Bag is an immutable, goroutine-safe linked list of Fields — the backbone
@@ -46,6 +72,7 @@ type Bag struct {
 	fields []Field
 	parent *Bag
 	group  string // group name; empty = no group
+	seen   atomic.Bool
 	cache  atomic.Pointer[bagCache]
 }
 
@@ -132,28 +159,95 @@ func (b *Bag) LoadCache(slot int) []byte {
 	if slot == 0 || b == nil {
 		return nil
 	}
-	c := b.cache.Load()
-	if c == nil {
-		return nil
+	if e := b.cache.Load().find(slot); e != nil {
+		return e.fragment()
 	}
-	return c.slots[slot-1]
+	return nil
 }
 
 // StoreCache saves encoded bytes for the given encoder slot so future
 // Encode calls can skip re-encoding this Bag. Slot 0 (no caching) is a
-// no-op. The internal cache structure is allocated lazily on first store.
+// no-op, and so is a store when the Bag already caches maxCacheSlots
+// encoders. The first stored value for a slot wins. data must not be
+// modified after the call.
 func (b *Bag) StoreCache(slot int, data []byte) {
 	if slot == 0 || b == nil {
 		return
 	}
+	b.storeEntry(bagCacheEntry{slot: slot, data: data, n: int32(len(data))})
+}
+
+// bagAction tells an encoder what to do with a field node.
+type bagAction uint8
+
+const (
+	// bagEncode: encode the node and its parents; do not cache.
+	bagEncode bagAction = iota
+	// bagHit: write the cached fragment and restore the cached group state.
+	bagHit
+	// bagStore: encode the node and its parents, then call store.
+	bagStore
+)
+
+// cached looks up the node's cache entry for slot and decides what the
+// encoder does with the node. A node is cached only from its second
+// encode on, counting encodes by any encoder, so a node encoded only
+// once, such as one made by a per-call With and written by a single
+// encoder, never allocates a cache entry. Once maxCacheSlots encoders
+// are cached, any other encoder just encodes the node.
+func (b *Bag) cached(slot int) (*bagCacheEntry, bagAction) {
+	if slot == 0 {
+		return nil, bagEncode
+	}
 	c := b.cache.Load()
-	if c == nil {
-		c = &bagCache{}
-		if !b.cache.CompareAndSwap(nil, c) {
-			c = b.cache.Load()
+	if e := c.find(slot); e != nil {
+		return e, bagHit
+	}
+	if c != nil && c.n == maxCacheSlots {
+		return nil, bagEncode
+	}
+	if !b.seen.Load() && !b.seen.Swap(true) {
+		return nil, bagEncode
+	}
+	return nil, bagStore
+}
+
+// store caches fragment, the encoded node and its parents without the
+// separator in front of it, together with the group state the encoder
+// has after the fragment: prefix for the text encoder, groups opened.
+// Both slices are copied.
+func (b *Bag) store(slot int, fragment, prefix []byte, groups int) {
+	data := make([]byte, len(fragment)+len(prefix))
+	copy(data, fragment)
+	copy(data[len(fragment):], prefix)
+	b.storeEntry(bagCacheEntry{slot: slot, data: data, n: int32(len(fragment)), groups: int32(groups)})
+}
+
+// storeEntry publishes a snapshot with e added, unless the slot is already
+// cached or the cache is full.
+func (b *Bag) storeEntry(e bagCacheEntry) {
+	for {
+		old := b.cache.Load()
+		if old.find(e.slot) != nil || old != nil && old.n == maxCacheSlots {
+			return
+		}
+		c := &bagCache{}
+		if old != nil {
+			*c = *old
+		}
+		c.entries[c.n] = e
+		c.n++
+		if b.cache.CompareAndSwap(old, c) {
+			return
 		}
 	}
-	c.slots[slot-1] = data
+}
+
+// acceptFields writes the node's own fields to enc.
+func (b *Bag) acceptFields(enc FieldEncoder) {
+	for i := range b.fields {
+		b.fields[i].Accept(enc)
+	}
 }
 
 // HasField reports whether any node in the Bag chain contains a field with
