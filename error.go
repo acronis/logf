@@ -11,8 +11,10 @@ type ErrorEncoder func(string, error, FieldEncoder)
 // message under the given key, and (if the error implements fmt.Formatter)
 // a verbose field with the full "%+v" output (stack traces, etc.).
 func DefaultErrorEncoder(key string, err error, enc FieldEncoder) {
-	NewErrorEncoder.Default()(key, err, enc)
+	encodeError(key, err, enc, defaultErrorEncoderConfig)
 }
+
+var defaultErrorEncoderConfig = ErrorEncoderConfig{}.WithDefaults()
 
 // ErrorEncoderConfig controls how errors are encoded — specifically the
 // verbose field suffix and whether verbose output is included at all.
@@ -43,13 +45,10 @@ var NewErrorEncoder = errorEncoderGetter(
 
 type errorEncoderGetter func(c ErrorEncoderConfig) ErrorEncoder
 
-var defaultErrorEncoder ErrorEncoder
-
+// Default returns the ErrorEncoder with the default config, which is
+// DefaultErrorEncoder.
 func (c errorEncoderGetter) Default() ErrorEncoder {
-	if defaultErrorEncoder == nil {
-		defaultErrorEncoder = c(ErrorEncoderConfig{})
-	}
-	return defaultErrorEncoder
+	return DefaultErrorEncoder
 }
 
 // encodeError encodes the given error as a set of fields.

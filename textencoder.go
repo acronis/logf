@@ -172,7 +172,7 @@ func buildTextEncoder(cfg TextEncoderConfig) Encoder {
 			TextEncoderConfig: enc.TextEncoderConfig,
 			slot:              enc.slot,
 			eseq:              enc.eseq,
-			jsonTEF:           enc.jsonTEF,
+			jsonTEF:           enc.jsonTEF.(Encoder).Clone().(TypeEncoderFactory),
 		}
 	}}
 	return enc
@@ -203,6 +203,7 @@ func (f *textEncoder) Clone() Encoder {
 		slot:              f.slot,
 		pool:              f.pool,
 		eseq:              f.eseq,
+		jsonTEF:           f.jsonTEF.(Encoder).Clone().(TypeEncoderFactory),
 	}
 }
 
@@ -499,6 +500,8 @@ func (f *textEncoder) EncodeTypeObject(v ObjectEncoder) {
 
 // jsonTypeEncoder returns a JSON TypeEncoder writing to f.buf.
 // Used for nested objects/arrays where JSON is more readable than key=value.
+// The JSON encoder keeps the buffer it writes to, so every text encoder
+// clone has its own.
 func (f *textEncoder) jsonTypeEncoder() TypeEncoder {
 	return f.jsonTEF.TypeEncoder(f.buf)
 }
