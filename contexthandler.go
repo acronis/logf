@@ -7,6 +7,9 @@ import "context"
 // way to attach request-scoped data (trace IDs, user info, etc.) that
 // will automatically appear in every log entry — no need to pass fields
 // around manually.
+//
+// The fields are kept by reference, not copied: do not modify fs or the
+// slice and byte data its fields point to afterwards. See NewBag.
 func With(ctx context.Context, fs ...Field) context.Context {
 	bag := BagFromContext(ctx).With(fs...)
 
