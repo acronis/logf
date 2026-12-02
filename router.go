@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 )
 
 // NewRouter returns a RouterBuilder for constructing a fan-out Handler
@@ -49,6 +50,10 @@ func (b *RouterBuilder) Route(enc Encoder, opts ...RouteOption) *RouterBuilder {
 // the ones passed to OutputCloser. Always defer
 // the close function to ensure data reaches its destination. Build returns
 // an error if the configuration is invalid (no routes or no outputs).
+//
+// Stop logging before calling close: Handle panics when it starts after
+// close, since the entry would be lost, but a Handle already in progress
+// when close starts is not waited for.
 func (b *RouterBuilder) Build() (Handler, func() error, error) {
 	if b.err != nil {
 		return nil, nil, b.err
@@ -160,7 +165,8 @@ type router struct {
 	groups     []routerEncoderGroup
 	allOutputs []*routerOutput
 	broadestLevel   Level
-	closed     sync.Once
+	closed     atomic.Bool
+	closeOnce  sync.Once
 }
 
 type routerEncoderGroup struct {
@@ -181,6 +187,10 @@ func (r *router) Enabled(_ context.Context, lvl Level) bool {
 }
 
 func (r *router) Handle(_ context.Context, e Entry) error {
+	if r.closed.Load() {
+		panic("logf: Router.Handle after close")
+	}
+
 	var writeErr error
 
 	for i := range r.groups {
@@ -215,7 +225,9 @@ func (r *router) Handle(_ context.Context, e Entry) error {
 
 func (r *router) close() error {
 	var err error
-	r.closed.Do(func() {
+	r.closeOnce.Do(func() {
+		r.closed.Store(true)
+
 		// Flush and sync every output before closing any: a writer can be
 		// closed by one route's OutputCloser and also written by another
 		// route's Output.

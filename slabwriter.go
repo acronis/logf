@@ -120,8 +120,9 @@ const (
 // # Concurrency
 //
 // Write and Flush are safe for concurrent use.
-// Write and Flush must not be called after or concurrently with Close.
-// Close itself is idempotent.
+// Write and Flush must not be called after or concurrently with Close;
+// calling them after Close panics, since anything written then would be
+// lost. Close itself is idempotent.
 type SlabWriter struct {
 	mu            sync.Mutex
 	slabSize      int
@@ -139,6 +140,7 @@ type SlabWriter struct {
 	done          chan struct{} // closed when I/O goroutine exits
 	closeErr      error         // Flush/Sync errors from drain; set before done is closed
 	closeOnce     sync.Once     // prevents double-close panic
+	closed        bool          // set by Close (protected by mu)
 	dropOnFull    bool          // if true, drop data instead of blocking on full pool
 	dropped       int64         // total messages dropped (protected by mu)
 	written       int64         // total messages accepted by Write (protected by mu)
@@ -263,9 +265,13 @@ func (b *SlabWriterBuilder) Build() *SlabWriter {
 // message does not fit in the remaining slab space, an early swap puts it
 // in a fresh slab. Messages larger than slabSize get a dedicated buffer.
 //
-// Write is safe for concurrent use. It must not be called after Close.
+// Write is safe for concurrent use. It panics if called after Close.
 func (sb *SlabWriter) Write(p []byte) (int, error) {
 	sb.mu.Lock()
+	if sb.closed {
+		sb.mu.Unlock()
+		panic("logf: SlabWriter.Write after Close")
+	}
 	sb.written++
 	if sb.dropOnFull {
 		sb.msgCount++
@@ -297,10 +303,14 @@ func (sb *SlabWriter) Write(p []byte) (int, error) {
 
 // Flush enqueues the current partial slab for writing by the background
 // I/O goroutine. It returns immediately without waiting for the write to
-// complete — if you need a durable flush, use Close instead. Must not be
-// called after Close.
+// complete — if you need a durable flush, use Close instead. It panics
+// if called after Close.
 func (sb *SlabWriter) Flush() error {
 	sb.mu.Lock()
+	if sb.closed {
+		sb.mu.Unlock()
+		panic("logf: SlabWriter.Flush after Close")
+	}
 	if sb.pos > 0 {
 		sb.swapSlab()
 	}
@@ -320,6 +330,7 @@ func (sb *SlabWriter) Sync() error {
 func (sb *SlabWriter) Close() error {
 	sb.closeOnce.Do(func() {
 		sb.mu.Lock()
+		sb.closed = true
 		if sb.pos > 0 {
 			// Non-blocking: current slab is not counted in full or pool,
 			// so at least one slot in full is always free.
