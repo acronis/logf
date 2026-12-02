@@ -223,7 +223,13 @@ func NewJSONEncoder(cfg JSONEncoderConfig) Encoder {
 // pointer indirection that a *JSONEncoderConfig approach would add to
 // every field access in the hot path.
 func buildJSONEncoder(cfg JSONEncoderConfig) Encoder {
-	enc := &jsonEncoder{JSONEncoderConfig: cfg.WithDefaults(), slot: AllocEncoderSlot()}
+	return newJSONEncoder(cfg, AllocEncoderSlot())
+}
+
+// newJSONEncoder creates a JSON Encoder that caches Bag output under the
+// given slot. Slot 0 disables the Bag cache.
+func newJSONEncoder(cfg JSONEncoderConfig, slot int) *jsonEncoder {
+	enc := &jsonEncoder{JSONEncoderConfig: cfg.WithDefaults(), slot: slot}
 	enc.pool = &sync.Pool{New: func() any {
 		return &jsonEncoder{
 			JSONEncoderConfig: enc.JSONEncoderConfig,
@@ -241,6 +247,10 @@ type jsonEncoder struct {
 	// Internal state.
 	buf         *Buffer
 	startBufLen int
+
+	// openGroups counts the JSON objects opened by Bag group nodes, to be
+	// closed at the end of the entry.
+	openGroups int
 }
 
 func (f *jsonEncoder) TypeEncoder(buf *Buffer) TypeEncoder {
@@ -278,6 +288,7 @@ func (f *jsonEncoder) Encode(e Entry) (*Buffer, error) {
 func (f *jsonEncoder) encode(buf *Buffer, e Entry) error {
 	f.buf = buf
 	f.startBufLen = buf.Len()
+	f.openGroups = 0
 
 	f.buf.AppendByte('{')
 
@@ -345,7 +356,7 @@ func (f *jsonEncoder) encode(buf *Buffer, e Entry) error {
 	}
 
 	// Close open groups (from WithGroup in Bag chains).
-	for n := countGroups(ctxBag) + countGroups(loggerBag); n > 0; n-- {
+	for n := f.openGroups; n > 0; n-- {
 		f.buf.AppendByte('}')
 	}
 
@@ -353,17 +364,6 @@ func (f *jsonEncoder) encode(buf *Buffer, e Entry) error {
 	f.buf.AppendByte('\n')
 
 	return nil
-}
-
-// countGroups counts group nodes in a Bag chain.
-func countGroups(bag *Bag) int {
-	n := 0
-	for b := bag; b != nil; b = b.parent {
-		if b.group != "" {
-			n++
-		}
-	}
-	return n
 }
 
 // skipTrailingGroups strips consecutive group nodes from the tip of a
@@ -396,29 +396,33 @@ func (f *jsonEncoder) encodeBag(bag *Bag) {
 		f.encodeBag(bag.parent)
 		f.addKey(bag.group)
 		f.buf.AppendByte('{')
+		f.openGroups++
 		return
 	}
 
-	// Field node: use cache.
-	if data := bag.LoadCache(f.slot); data != nil {
-		f.buf.AppendBytes(data)
-		return
-	}
-
-	start := f.buf.Len()
-
-	// Walk parent first to preserve field order (parent before child).
-	f.encodeBag(bag.parent)
-
-	for _, field := range bag.fields {
-		field.Accept(f)
-	}
-
-	// Cache the encoded bytes (includes parent content).
-	if f.slot != 0 {
-		encoded := make([]byte, f.buf.Len()-start)
-		copy(encoded, f.buf.Data[start:])
-		bag.StoreCache(f.slot, encoded)
+	// Field node. A cached fragment starts at its first key; the
+	// separator in front of it depends on where it is written.
+	e, act := bag.cached(f.slot)
+	switch act {
+	case bagHit:
+		if e.n != 0 {
+			f.appendSeparator()
+			f.buf.AppendBytes(e.fragment())
+		}
+		f.openGroups += int(e.groups)
+	case bagEncode:
+		f.encodeBag(bag.parent)
+		bag.acceptFields(f)
+	case bagStore:
+		start, groups := f.buf.Len(), f.openGroups
+		f.encodeBag(bag.parent)
+		bag.acceptFields(f)
+		// The fragment starts with a quoted key, so a leading ',' can only
+		// be the separator written in front of it.
+		if start < f.buf.Len() && f.buf.Data[start] == ',' {
+			start++
+		}
+		bag.store(f.slot, f.buf.Data[start:], nil, f.openGroups-groups)
 	}
 }
 

@@ -155,11 +155,12 @@ func (b *TextEncoderBuilder) Build() Encoder {
 func buildTextEncoder(cfg TextEncoderConfig) Encoder {
 	cfg = cfg.WithDefaults()
 	// Shared JSON encoder for nested object/array/any rendering.
-	jsonTEF := buildJSONEncoder(JSONEncoderConfig{
+	// It never encodes Bags, so it takes no cache slot.
+	jsonTEF := newJSONEncoder(JSONEncoderConfig{
 		EncodeTime:     cfg.EncodeTime,
 		EncodeDuration: cfg.EncodeDuration,
 		EncodeError:    cfg.EncodeError,
-	}).(TypeEncoderFactory)
+	}, 0)
 	enc := &textEncoder{
 		TextEncoderConfig: cfg,
 		slot:              AllocEncoderSlot(),
@@ -188,7 +189,12 @@ type textEncoder struct {
 	jsonTEF      TypeEncoderFactory
 	fieldSepDone bool
 	groupDepth   int
-	groupPrefix  string
+	groupPrefix  []byte
+
+	// noCache disables the Bag cache while the logger Bag is encoded
+	// inside groups opened by the context Bag: its keys then carry a
+	// prefix that does not belong to the logger Bag.
+	noCache bool
 }
 
 func (f *textEncoder) Clone() Encoder {
@@ -207,7 +213,7 @@ func (f *textEncoder) Encode(e Entry) (*Buffer, error) {
 	err := clone.encode(buf, e)
 
 	clone.buf = nil
-	clone.groupPrefix = ""
+	clone.groupPrefix = clone.groupPrefix[:0]
 	clone.groupDepth = 0
 	clone.fieldSepDone = false
 	f.pool.Put(clone)
@@ -277,7 +283,9 @@ func (f *textEncoder) encode(buf *Buffer, e Entry) error {
 	f.encodeBag(ctxBag)
 
 	// Logger's fields.
+	f.noCache = len(f.groupPrefix) != 0
 	f.encodeBag(loggerBag)
+	f.noCache = false
 
 	// Entry's fields.
 	for i := range e.Fields {
@@ -304,28 +312,60 @@ func (f *textEncoder) encodeBag(bag *Bag) {
 	if bag.group != "" {
 		f.encodeBag(bag.parent)
 		// Push group prefix for nested fields.
-		f.groupPrefix += bag.group + "."
-		f.groupDepth++
+		f.pushGroup(bag.group)
 		return
 	}
 
-	// Field node: use cache.
-	if data := bag.LoadCache(f.slot); data != nil {
-		f.buf.AppendBytes(data)
-		return
+	// Field node. A cached fragment starts at its first key; the › marker
+	// and the space in front of it depend on where it is written.
+	slot := f.slot
+	if f.noCache {
+		slot = 0
 	}
+	e, act := bag.cached(slot)
+	switch act {
+	case bagHit:
+		if e.n != 0 {
+			if !f.fieldSepDone {
+				f.beginFields()
+			}
+			f.appendSeparator()
+			f.buf.AppendBytes(e.fragment())
+		}
+		f.groupPrefix = append(f.groupPrefix, e.prefix()...)
+		f.groupDepth += int(e.groups)
+	case bagEncode:
+		f.encodeBag(bag.parent)
+		bag.acceptFields(f)
+	case bagStore:
+		// Write the marker up front so the fragment starts right after it,
+		// and take it back if the node writes nothing.
+		mark, marked := f.buf.Len(), !f.fieldSepDone
+		if marked {
+			f.beginFields()
+		}
+		// The first key writes a space in front of itself exactly when
+		// separatorNext holds here; a space that is part of the key stays.
+		start, sep := f.buf.Len(), f.separatorNext()
+		prefix, depth := len(f.groupPrefix), f.groupDepth
+		f.encodeBag(bag.parent)
+		bag.acceptFields(f)
+		switch {
+		case f.buf.Len() == start && marked:
+			f.buf.Data = f.buf.Data[:mark]
+			f.fieldSepDone = false
+			start = mark
+		case f.buf.Len() > start && sep:
+			start++
+		}
+		bag.store(slot, f.buf.Data[start:], f.groupPrefix[prefix:], f.groupDepth-depth)
+	}
+}
 
-	start := f.buf.Len()
-	f.encodeBag(bag.parent)
-	for _, field := range bag.fields {
-		field.Accept(f)
-	}
-
-	if f.slot != 0 {
-		encoded := make([]byte, f.buf.Len()-start)
-		copy(encoded, f.buf.Data[start:])
-		bag.StoreCache(f.slot, encoded)
-	}
+func (f *textEncoder) pushGroup(name string) {
+	f.groupPrefix = append(f.groupPrefix, name...)
+	f.groupPrefix = append(f.groupPrefix, '.')
+	f.groupDepth++
 }
 
 // --- TypeEncoder ---
@@ -469,19 +509,23 @@ func (f *textEncoder) EncodeTypeUnsafeBytes(v unsafe.Pointer) {
 
 // --- FieldEncoder ---
 
+// beginFields writes the › marker in front of the first field.
+func (f *textEncoder) beginFields() {
+	f.fieldSepDone = true
+	f.appendSeparator()
+	f.eseq.dim(f.buf, func() {
+		f.buf.AppendString("›")
+	})
+}
+
 func (f *textEncoder) addKey(k string) {
 	if !f.fieldSepDone {
-		// First field — emit › separator.
-		f.fieldSepDone = true
-		f.appendSeparator()
-		f.eseq.dim(f.buf, func() {
-			f.buf.AppendString("›")
-		})
+		f.beginFields()
 	}
 	f.appendSeparator()
 	f.eseq.at2(f.buf, escBrightBlue, escItalic, func() {
-		if f.groupPrefix != "" {
-			f.buf.AppendString(f.groupPrefix)
+		if len(f.groupPrefix) != 0 {
+			f.buf.AppendBytes(f.groupPrefix)
 		}
 		f.buf.AppendString(k)
 	})
@@ -531,12 +575,13 @@ func (f *textEncoder) EncodeFieldGroup(k string, fs []Field) {
 		return
 	}
 	// Push group prefix, encode fields, pop.
-	saved := f.groupPrefix
-	f.groupPrefix += k + "."
+	saved := len(f.groupPrefix)
+	f.groupPrefix = append(f.groupPrefix, k...)
+	f.groupPrefix = append(f.groupPrefix, '.')
 	for _, field := range fs {
 		field.Accept(f)
 	}
-	f.groupPrefix = saved
+	f.groupPrefix = f.groupPrefix[:saved]
 }
 
 func (f *textEncoder) EncodeFieldError(k string, v error) {
@@ -546,13 +591,15 @@ func (f *textEncoder) EncodeFieldError(k string, v error) {
 // --- helpers ---
 
 func (f *textEncoder) appendSeparator() {
-	if f.buf.Len() == f.startBufLen {
-		return
+	if f.separatorNext() {
+		f.buf.AppendByte(' ')
 	}
-	if f.buf.Back() == '=' {
-		return
-	}
-	f.buf.AppendByte(' ')
+}
+
+// separatorNext reports whether appendSeparator writes a space at the
+// current position. It does not after an empty value, which ends in '='.
+func (f *textEncoder) separatorNext() bool {
+	return f.buf.Len() != f.startBufLen && f.buf.Back() != '='
 }
 
 func (f *textEncoder) appendTime(t time.Time) {
