@@ -332,7 +332,7 @@ func TestEncoder(t *testing.T) {
 				require.EqualValues(t, tc.golden, b.String())
 			} else {
 				// CallerPC: line number is dynamic, just check key presence.
-				assert.Contains(t, b.String(), `"caller":"logf/jsonencoder_test.go:`)
+				assert.Contains(t, b.String(), `"caller":"`+pkgDir+`/jsonencoder_test.go:`)
 			}
 
 			var a map[string]interface{}
