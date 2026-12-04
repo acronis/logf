@@ -1,6 +1,7 @@
 package logf
 
 import (
+	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -51,7 +52,8 @@ type WriterSlotOption func(*WriterSlot)
 // WithSlotBuffer enables buffering of early writes before Set is called,
 // keeping up to size bytes in memory so you do not lose startup logs.
 // Writes that do not fit entirely are dropped (no partial writes). The
-// buffer is flushed to the real writer on the first Write after Set.
+// buffer is written to the real writer by the first Write, Flush or Sync
+// after Set.
 func WithSlotBuffer(size int) WriterSlotOption {
 	return func(s *WriterSlot) {
 		if size > 0 {
@@ -63,10 +65,12 @@ func WithSlotBuffer(size int) WriterSlotOption {
 
 // Write writes p to the real writer if Set has been called. Before Set,
 // data is buffered (if WithSlotBuffer was used) or silently dropped.
+// If writing the buffered data fails, Write still writes p and returns
+// that error along with its own.
 func (s *WriterSlot) Write(p []byte) (int, error) {
 	if ref := s.w.Load(); ref != nil {
 		if s.bufSize > 0 && !s.flushed.Load() {
-			s.flushPending(ref.w)
+			return s.drainAndWrite(ref.w, p)
 		}
 		return ref.w.Write(p)
 	}
@@ -86,45 +90,70 @@ func (s *WriterSlot) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// drainAndWrite writes the pre-Set buffer to w, then p, and returns the
+// errors of both.
+func (s *WriterSlot) drainAndWrite(w Writer, p []byte) (int, error) {
+	err := s.flushPending(w)
+	n, werr := w.Write(p)
+	if err != nil {
+		return n, errors.Join(err, werr)
+	}
+	return n, werr
+}
+
 // flushPending writes the pre-Set buffer to w under the mutex.
 // All concurrent Write calls block until the buffer is flushed,
 // guaranteeing that buffered data appears before any post-Set writes.
-// This happens at most once per WriterSlot lifetime.
-func (s *WriterSlot) flushPending(w Writer) {
+// This happens at most once per WriterSlot lifetime: if it fails, the
+// buffered data is dropped and the error is returned to this caller only.
+func (s *WriterSlot) flushPending(w Writer) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	buf := s.buf
 	if buf == nil {
-		s.mu.Unlock()
-		return
+		return nil
 	}
+	var err error
 	if len(buf) > 0 {
-		_, _ = w.Write(buf)
-		_ = w.Flush()
+		_, err = w.Write(buf)
+		err = errors.Join(err, w.Flush())
 	}
 	s.buf = nil
 	s.flushed.Store(true)
-	s.mu.Unlock()
+	return err
 }
 
-// Flush delegates to the real writer's Flush. No-op before Set.
-func (s *WriterSlot) Flush() error {
-	if ref := s.w.Load(); ref != nil {
-		return ref.w.Flush()
+// drainPending writes the pre-Set buffer to w if it has not been written yet.
+func (s *WriterSlot) drainPending(w Writer) error {
+	if s.bufSize > 0 && !s.flushed.Load() {
+		return s.flushPending(w)
 	}
 	return nil
 }
 
-// Sync delegates to the real writer's Sync. No-op before Set.
+// Flush writes any data buffered before Set to the real writer, then
+// delegates to its Flush. No-op before Set.
+func (s *WriterSlot) Flush() error {
+	if ref := s.w.Load(); ref != nil {
+		err := s.drainPending(ref.w)
+		return errors.Join(err, ref.w.Flush())
+	}
+	return nil
+}
+
+// Sync writes any data buffered before Set to the real writer, then
+// delegates to its Sync. No-op before Set.
 func (s *WriterSlot) Sync() error {
 	if ref := s.w.Load(); ref != nil {
-		return ref.w.Sync()
+		err := s.drainPending(ref.w)
+		return errors.Join(err, ref.w.Sync())
 	}
 	return nil
 }
 
 // Set connects the slot to a real writer. Any buffered data will be
-// flushed on the next Write call, preserving temporal ordering without
-// blocking Set itself. The writer is automatically wrapped via
+// written on the next Write, Flush or Sync call, preserving temporal
+// ordering without blocking Set itself. The writer is automatically wrapped via
 // WriterFromIO if needed.
 //
 // Set is NOT safe for concurrent calls — call it from a single goroutine.
