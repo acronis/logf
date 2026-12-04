@@ -79,13 +79,21 @@ type Bag struct {
 // NewBag creates a root Bag node with the given fields. Most of the time
 // you will not call this directly — Logger.With and logf.With handle Bag
 // creation for you.
+//
+// The Bag keeps fs and the data that slice-backed fields point to (Bytes,
+// ByteString, Strings, Ints on 64-bit platforms, Ints64, Floats64,
+// Durations, Group) by reference, without copying. That data is read when
+// an entry is encoded, and the built-in encoders may cache and reuse the
+// result, so a later change to it may or may not show up in the output.
+// Do not modify fs or that data after passing it here.
 func NewBag(fs ...Field) *Bag {
 	return &Bag{fields: fs}
 }
 
 // With returns a new Bag that includes the given additional fields. The
 // original Bag is not modified — the new node simply points to the parent.
-// O(1) time, zero copies.
+// O(1) time, zero copies: fs is kept by reference as in NewBag, so do not
+// modify fs or the data its fields point to afterwards.
 func (b *Bag) With(fs ...Field) *Bag {
 	return &Bag{fields: fs, parent: b}
 }
