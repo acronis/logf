@@ -15,17 +15,6 @@ const defaultSlotBufferSize = 256 << 10
 
 var errSlotSettled = errors.New("logf: WriterSlot already has a destination or was discarded")
 
-// NewWriterSlot returns a new WriterSlot ready for use. Before Set is
-// called, writes are buffered, up to 256 KB unless WithSlotBuffer sets
-// another size.
-func NewWriterSlot(opts ...WriterSlotOption) *WriterSlot {
-	s := &WriterSlot{bufSize: defaultSlotBufferSize, errW: os.Stderr}
-	for _, opt := range opts {
-		opt(s)
-	}
-	return s
-}
-
 // WriterSlot is a placeholder Writer you can wire into a Logger now and
 // connect to a real destination later via Set. This solves the
 // chicken-and-egg problem where you need a Logger at startup but the
@@ -66,8 +55,16 @@ type WriterSlotStats struct {
 	Dropped  int64 // writes dropped before Set because the buffer was full
 }
 
-// writerRef wraps Writer to avoid double indirection through atomic.Pointer.
-type writerRef struct{ w Writer }
+// NewWriterSlot returns a new WriterSlot ready for use. Before Set is
+// called, writes are buffered, up to 256 KB unless WithSlotBuffer sets
+// another size.
+func NewWriterSlot(opts ...WriterSlotOption) *WriterSlot {
+	s := &WriterSlot{bufSize: defaultSlotBufferSize, errW: os.Stderr}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
+}
 
 // WriterSlotOption configures a WriterSlot at creation time.
 type WriterSlotOption func(*WriterSlot)
@@ -101,22 +98,6 @@ func (s *WriterSlot) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return s.writeBeforeSet(p)
-}
-
-// writeBeforeSet buffers p, unless Set finished while this call waited
-// for the mutex: then p goes to the destination, after the buffer.
-func (s *WriterSlot) writeBeforeSet(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ref := s.w.Load(); ref != nil {
-		return ref.w.Write(p)
-	}
-	if len(p) <= s.bufSize-len(s.buf) {
-		s.buf = append(s.buf, p...)
-	} else {
-		s.dropped++
-	}
-	return len(p), nil
 }
 
 // Flush delegates to the destination's Flush. No-op before Set.
@@ -189,6 +170,22 @@ func (s *WriterSlot) Stats() WriterSlotStats {
 	return WriterSlotStats{Buffered: len(s.buf), Dropped: s.dropped}
 }
 
+// writeBeforeSet buffers p, unless Set finished while this call waited
+// for the mutex: then p goes to the destination, after the buffer.
+func (s *WriterSlot) writeBeforeSet(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ref := s.w.Load(); ref != nil {
+		return ref.w.Write(p)
+	}
+	if len(p) <= s.bufSize-len(s.buf) {
+		s.buf = append(s.buf, p...)
+	} else {
+		s.dropped++
+	}
+	return len(p), nil
+}
+
 // install writes the buffer to dst and routes later writes to it, under
 // the mutex. The deferred unlock keeps the slot usable if dst panics.
 func (s *WriterSlot) install(dst Writer) (dropped int64, err error) {
@@ -225,3 +222,6 @@ func reportDropped(w io.Writer, dropped int64) {
 	defer func() { _ = recover() }()
 	fmt.Fprintf(w, "logf: WriterSlot: %d writes dropped before Set, the buffer was full\n", dropped)
 }
+
+// writerRef wraps Writer to avoid double indirection through atomic.Pointer.
+type writerRef struct{ w Writer }
