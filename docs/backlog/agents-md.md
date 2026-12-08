@@ -8,7 +8,11 @@ The repo has no written rules for contributors or coding agents. What a reviewer
 
 Layout: the rules live in `CONTRIBUTING.md`, the usual place for them in an open-source project. `AGENTS.md` only points there, and `CLAUDE.md` is the single line `@AGENTS.md`. A rule written anywhere else is a copy that will drift.
 
-Style base: Effective Go, plus the [Uber Go Style Guide](https://github.com/uber-go/guide/blob/master/style.md) by reference rather than restated. It already covers the order inside a file ("Function Grouping and Ordering": types, consts and vars first, then exported functions, private helpers at the end) and how to declare errors callers match ("Error Types"). If the file also adopts "do not export global variables", it should exempt sentinel errors such as `ErrClosed`, which follow the standard library (`io.EOF`, `os.ErrClosed`).
+Style base: Effective Go, plus the [Uber Go Style Guide](https://github.com/uber-go/guide/blob/master/style.md) by link rather than copied in. Copying it was considered and rejected: it is about 4,100 lines that every agent session would carry, agents already know it, and parts of it do not fit logf (it recommends functional options, logf uses builders). Whatever a linter can check is left to the linters, see `lint-style.md`. This file states only what they cannot:
+
+- **A type stays together with its constructor and methods.** `funcorder` checks the order within one receiver, not that another type's code sits in between. A small private type used by one file, such as an error type, goes at the end of that file.
+- **Where logf departs from Uber**: builders instead of functional options, and any other choice that should not be "fixed".
+- **Sentinel errors** such as `ErrClosed` are exported package variables, as in the standard library (`io.EOF`, `os.ErrClosed`), even though Uber discourages mutable globals.
 
 What the logf-specific part should say:
 
