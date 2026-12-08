@@ -22,5 +22,12 @@ What the logf-specific part should say:
 - **Tests**: a regression test fails on main and passes on the branch; `go test -race ./...` and `golangci-lint run` pass; the caller tests need the checkout directory to be named `logf`.
 - **Use after close is reported, not hidden** (after #11 is merged): a `SlabWriter` used after `Close` returns `ErrClosed` and reports it once to its error writer, which defaults to stderr. Entries written at shutdown are the ones people look for, so a change must not make such a loss silent again.
 - **Pull requests**: one purpose per PR. When review changes the approach, remove the code and tests of the old one and rewrite the title, description and commit message to match the final diff.
+- **Silencing a linter**: an exclusion in `.golangci.yml` or a `//nolint:<linter> // <reason>`, never code written only to quiet it, such as `_, _ =` in front of a call.
+- **AI-assisted contributions**, for outside contributors: review your own change before sending it; be able to explain every line, "the AI wrote it" is not an answer; keep the PR small enough for a person to read; a PR that ignores these rules after being pointed to them may be closed.
+
+Form:
+
+- **A short map of how logf fits together**, one screen: the path of an entry from Logger through Handler, encoder and writer, which parts are the hot path, how the router closes its writers, how Bag caches its encoding. An agent that reads it does not have to rediscover this from the code on every change.
+- **A checklist before opening a PR** rather than prose. Short items an agent ticks one by one are followed more reliably than paragraphs, for example "Did this add work to the hot path? If so, why can it not run at Build time, at close time or after a failure?"
 
 Possibly in the same change: tests with `testing.AllocsPerRun` that pin zero allocations on the main paths. They fail deterministically, without benchmarks or noise. They do not catch added time, only added allocations.

@@ -20,6 +20,20 @@ Candidates, with the findings each reported on main at 6a9766f when run alone:
 
 `decorder` was tried too and reports nothing with its default settings.
 
+Beyond the style guide, these fit logf too:
+
+| linter | what it checks | findings |
+|---|---|---|
+| `testifylint` | testify used as intended: `ErrorIs`, `Len`, expected before actual | 100 |
+| `modernize` | current Go: `min`/`max`, `range` over an int, `slices` | 48 |
+| `gocritic`, `performance` tag | `hugeParam`, `rangeValCopy`: large values copied | 12 outside tests |
+| `godoclint` | doc comments on the exported API | 4 |
+| `perfsprint`, `prealloc`, `unconvert`, `nilnil`, `predeclared`, `misspell`, `govet` with `shadow` | small and cheap | not counted |
+
+Most `hugeParam` findings are `Entry` (112 bytes) passed by value to `Handler.Handle`. That is a public API choice, as with `slog.Record`, so it needs an exclusion; otherwise the linter pushes toward a breaking change.
+
+Not useful here: `bodyclose`, `noctx`, `sqlclosecheck` (no HTTP or SQL), `wrapcheck` (it would demand wrapping errors from the user's `io.Writer`), `gocyclo` and `nestif` (the encoders are branchy by nature, the thresholds would need constant tuning).
+
 How to do it:
 
 - After the open fix PRs are merged, so the reordering does not conflict with them.
