@@ -25,6 +25,11 @@ type Encoder interface {
 // (or whatever array representation the encoder uses). Implement
 // EncodeLogfArray and pass your type to logf.Array().
 //
+// If EncodeLogfArray returns an error, the built-in encoders keep what it
+// wrote and add the error text as a string field named key+"Error" next
+// to the array. An error from an array written as an element of another
+// array has no key to attach to and is dropped.
+//
 // Example:
 //
 //	type stringArray []string
@@ -43,6 +48,11 @@ type ArrayEncoder interface {
 // objects with named fields. This is how you get zero-allocation logging
 // for your domain types — no reflection, no fmt.Sprintf, just direct
 // calls to the encoder.
+//
+// If EncodeLogfObject returns an error, the built-in encoders keep what it
+// wrote and add the error text as a string field named key+"Error" next
+// to the object. An error from an object written as an element of an
+// array has no key to attach to and is dropped.
 //
 // Example:
 //

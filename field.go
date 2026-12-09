@@ -246,6 +246,9 @@ func ByteString(k string, v []byte) Field {
 // common Go types (scalars, pointers, slices, time, errors, Stringer)
 // and falls back to reflection for named types.
 //
+// The built-in encoders write a value the fallback cannot marshal as a
+// string field named k+"Error" holding the error, in place of k.
+//
 // For hot paths, prefer the specific constructors (String, Int, etc.) —
 // they avoid the type switch overhead entirely.
 func Any(k string, v interface{}) Field {
@@ -554,7 +557,9 @@ func (fd Field) Accept(v FieldEncoder) {
 		v.EncodeFieldArray(fd.Key, fd.Any.(ArrayEncoder))
 	case FieldTypeObject:
 		if fd.Key == "" {
-			_ = (fd.Any.(ObjectEncoder)).EncodeLogfObject(v)
+			if err := (fd.Any.(ObjectEncoder)).EncodeLogfObject(v); err != nil {
+				encodeCallbackError(v, fd.Key, err)
+			}
 		} else {
 			v.EncodeFieldObject(fd.Key, fd.Any.(ObjectEncoder))
 		}

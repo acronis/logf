@@ -363,7 +363,7 @@ func TestTextEncoder(t *testing.T) {
 				assert.Equal(t, tc.golden, b.String())
 			} else {
 				// CallerPC: line number is dynamic, just check key presence.
-				assert.Contains(t, b.String(), "→ logf/textencoder_test.go:")
+				assert.Contains(t, b.String(), "→ "+pkgDir+"/textencoder_test.go:")
 			}
 			b.Free()
 		})

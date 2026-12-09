@@ -45,7 +45,8 @@ func (b *RouterBuilder) Route(enc Encoder, opts ...RouteOption) *RouterBuilder {
 }
 
 // Build validates the configuration and returns the Router as a Handler,
-// plus a close function that flushes and syncs all writers. Always defer
+// plus a close function that flushes and syncs all writers, then closes
+// the ones passed to OutputCloser. Always defer
 // the close function to ensure data reaches its destination. Build returns
 // an error if the configuration is invalid (no routes or no outputs).
 func (b *RouterBuilder) Build() (Handler, func() error, error) {
@@ -140,7 +141,8 @@ func Output(level Level, w io.Writer) RouteOption {
 // OutputCloser is like Output but transfers ownership of the writer to
 // the router — the router's close function will call Close on w after
 // flushing. Perfect for SlabWriters and other resources you want the
-// router to manage:
+// router to manage. A writer shared by several routes is closed once per
+// OutputCloser, so give it to OutputCloser once and to Output elsewhere:
 //
 //	sw := logf.NewSlabWriter(conn).SlabSize(64*1024).SlabCount(8).Build()
 //	router, close, _ := logf.NewRouter().
@@ -214,9 +216,14 @@ func (r *router) Handle(_ context.Context, e Entry) error {
 func (r *router) close() error {
 	var err error
 	r.closed.Do(func() {
+		// Flush and sync every output before closing any: a writer can be
+		// closed by one route's OutputCloser and also written by another
+		// route's Output.
 		for _, o := range r.allOutputs {
 			err = errors.Join(err, o.w.Flush())
 			err = errors.Join(err, o.w.Sync())
+		}
+		for _, o := range r.allOutputs {
 			if o.closeFn != nil {
 				err = errors.Join(err, o.closeFn())
 			}
