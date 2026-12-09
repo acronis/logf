@@ -9,7 +9,7 @@ import "context"
 // around manually.
 //
 // The fields are kept by reference, not copied: do not modify fs or the
-// slice and byte data its fields point to afterwards. See NewBag.
+// data and values its fields refer to afterwards. See NewBag.
 func With(ctx context.Context, fs ...Field) context.Context {
 	bag := BagFromContext(ctx).With(fs...)
 

@@ -112,7 +112,7 @@ func (l *Logger) WithCallerSkip(skip int) *Logger {
 // calling With multiple times builds up context over time.
 //
 // The fields are kept by reference, not copied: do not modify fs or the
-// slice and byte data its fields point to afterwards. See NewBag.
+// data and values its fields refer to afterwards. See NewBag.
 func (l *Logger) With(fs ...Field) *Logger {
 	cc := l.clone()
 	cc.bag = l.bag.With(fs...)

@@ -86,6 +86,16 @@ type Bag struct {
 // an entry is encoded, and the built-in encoders may cache and reuse the
 // result, so a later change to it may or may not show up in the output.
 // Do not modify fs or that data after passing it here.
+//
+// Fields whose value is read while encoding (Object, Array, Inline, Error,
+// NamedError, and Any when it does not convert the value on the spot, such
+// as an error, a map or a pointer to a struct) keep the value they were
+// given without deep-copying what it refers to, and encoding reads that
+// state. The encoded output of a Bag may be cached and reused, so do not
+// rely on such a value being read for every entry or a fixed number of
+// times. Pass a value that changes in a field built at each log call
+// instead. The value must also be safe to read from every goroutine that
+// logs.
 func NewBag(fs ...Field) *Bag {
 	return &Bag{fields: fs}
 }
