@@ -154,8 +154,9 @@ func (b *TextEncoderBuilder) Build() Encoder {
 
 func buildTextEncoder(cfg TextEncoderConfig) Encoder {
 	cfg = cfg.WithDefaults()
-	// Shared JSON encoder for nested object/array/any rendering.
-	// It never encodes Bags, so it takes no cache slot.
+	// Template JSON encoder for nested object/array/any rendering. Every
+	// text encoder clone gets its own copy, since a JSON encoder keeps the
+	// buffer it writes to. It never encodes Bags, so it takes no cache slot.
 	jsonTEF := newJSONEncoder(JSONEncoderConfig{
 		EncodeTime:     cfg.EncodeTime,
 		EncodeDuration: cfg.EncodeDuration,
