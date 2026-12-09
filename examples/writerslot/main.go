@@ -12,9 +12,8 @@ import (
 )
 
 func main() {
-	// Create a slot with pre-Set buffering (4 KB).
-	// Writes before Set are buffered, not dropped.
-	slot := logf.NewWriterSlot(logf.WithSlotBuffer(4096))
+	// Create a slot. Writes before Set are buffered (256 KB by default).
+	slot := logf.NewWriterSlot()
 
 	// Logger works immediately — writes go to buffer.
 	logger := logf.NewLogger().Output(slot).Build()
@@ -30,9 +29,12 @@ func main() {
 	}
 	defer file.Close()
 
-	// Connect the real destination.
-	// Buffered data is flushed on the first Write after Set.
-	slot.Set(file)
+	// Connect the real destination. Set writes the buffered entries to
+	// it first. If the destination will never come (for example, it is
+	// disabled in config), call slot.Discard() instead to free the buffer.
+	if err := slot.Set(file); err != nil {
+		panic(err)
+	}
 
 	// From now on, writes go directly to file.
 	logger.Info(ctx, "config loaded, logging to file")
