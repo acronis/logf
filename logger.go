@@ -110,6 +110,9 @@ func (l *Logger) WithCallerSkip(skip int) *Logger {
 // With returns a new Logger that includes the given fields in every
 // subsequent log entry. Fields are accumulated, not replaced — so
 // calling With multiple times builds up context over time.
+//
+// The fields are kept by reference, not copied: do not modify fs or the
+// data and values its fields refer to afterwards. See NewBag.
 func (l *Logger) With(fs ...Field) *Logger {
 	cc := l.clone()
 	cc.bag = l.bag.With(fs...)
