@@ -538,7 +538,19 @@ func (f *textEncoder) addKey(k string) {
 	})
 }
 
-func (f *textEncoder) EncodeFieldAny(k string, v interface{}) { f.addKey(k); f.EncodeTypeAny(v) }
+func (f *textEncoder) EncodeFieldAny(k string, v interface{}) {
+	if !f.fieldSepDone {
+		f.beginFields()
+	}
+	mark := f.buf.Len()
+	f.addKey(k)
+	if err := f.jsonTypeEncoder().(*jsonEncoder).encodeAny(v); err != nil {
+		// Drop the key and report the error in its own field instead.
+		f.buf.Data = f.buf.Data[:mark]
+		encodeCallbackError(f, k, err)
+	}
+}
+
 func (f *textEncoder) EncodeFieldBool(k string, v bool)       { f.addKey(k); f.EncodeTypeBool(v) }
 func (f *textEncoder) EncodeFieldInt64(k string, v int64)     { f.addKey(k); f.EncodeTypeInt64(v) }
 func (f *textEncoder) EncodeFieldUint64(k string, v uint64)   { f.addKey(k); f.EncodeTypeUint64(v) }
@@ -560,15 +572,24 @@ func (f *textEncoder) EncodeFieldDurations(k string, v []time.Duration) {
 	f.addKey(k)
 	f.EncodeTypeDurations(v)
 }
-func (f *textEncoder) EncodeFieldArray(k string, v ArrayEncoder) { f.addKey(k); f.EncodeTypeArray(v) }
+func (f *textEncoder) EncodeFieldArray(k string, v ArrayEncoder) {
+	f.addKey(k)
+	if err := f.jsonTypeEncoder().(*jsonEncoder).encodeArray(v); err != nil {
+		encodeCallbackError(f, k, err)
+	}
+}
 
 func (f *textEncoder) EncodeFieldObject(k string, v ObjectEncoder) {
 	if k == "" {
-		_ = v.EncodeLogfObject(f)
+		if err := v.EncodeLogfObject(f); err != nil {
+			encodeCallbackError(f, k, err)
+		}
 		return
 	}
 	f.addKey(k)
-	f.EncodeTypeObject(v)
+	if err := f.jsonTypeEncoder().(*jsonEncoder).encodeObject(v); err != nil {
+		encodeCallbackError(f, k, err)
+	}
 }
 
 func (f *textEncoder) EncodeFieldGroup(k string, fs []Field) {

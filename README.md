@@ -354,16 +354,21 @@ WriterSlot lets you start logging immediately and connect the real
 destination later:
 
 ```go
-slot := logf.NewWriterSlot(logf.WithSlotBuffer(4096))
+slot := logf.NewWriterSlot()
 logger := logf.NewLogger().Output(slot).Build()
 
 logger.Info(ctx, "booting up")       // buffered
 logger.Info(ctx, "config loaded")    // buffered
 
-slot.Set(file)                       // buffer flushed, future writes go to file
+err := slot.Set(file)                // buffer written to file, future writes go to file
 
 logger.Info(ctx, "ready to serve")   // written directly
 ```
+
+The buffer holds 256 KB by default (`WithSlotBuffer` changes it). Writes
+that don't fit are dropped: `Stats()` counts them, and `Set` reports them
+on stderr. If `Set` fails, nothing changes and you can try again. If the
+destination will never come, `slot.Discard()` frees the buffer.
 
 ## Why not just use slog?
 

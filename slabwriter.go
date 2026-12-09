@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +15,10 @@ const (
 	defaultSlabSize  = 4 * 1024
 	defaultSlabCount = 4
 )
+
+// ErrClosed is returned by SlabWriter.Write and Flush after Close.
+// errors.Is(err, os.ErrClosed) matches it too.
+var ErrClosed error = closedError{}
 
 // SlabWriter is an async buffered writer that keeps your logging goroutines
 // fast by decoupling them from slow I/O. It uses a pool of pre-allocated
@@ -121,7 +127,10 @@ const (
 //
 // Write and Flush are safe for concurrent use.
 // Write and Flush must not be called after or concurrently with Close.
-// Close itself is idempotent.
+// Once Close has started they return ErrClosed and report the first such
+// call to the error writer, since anything written then is lost; a call
+// that takes the lock before Close does is written as usual. Close itself
+// is idempotent.
 type SlabWriter struct {
 	mu            sync.Mutex
 	slabSize      int
@@ -133,12 +142,14 @@ type SlabWriter struct {
 	flushBuf      []byte        // reusable buffer for idle flush (ioLoop only)
 	w             Writer        // destination
 	errW          io.Writer     // destination for I/O error reports (nil = discard)
+	errMu         sync.Mutex    // serializes writes to errW
 	errCount      int64         // consecutive write errors (ioLoop only, no mutex)
 	flushInterval time.Duration // idle flush interval (0 = no idle flush)
 	stop          chan struct{} // closed to signal shutdown
 	done          chan struct{} // closed when I/O goroutine exits
 	closeErr      error         // Flush/Sync errors from drain; set before done is closed
-	closeOnce     sync.Once     // prevents double-close panic
+	closed        bool          // set by Close (protected by mu)
+	closedSeen    atomic.Bool   // use after Close already reported
 	dropOnFull    bool          // if true, drop data instead of blocking on full pool
 	dropped       int64         // total messages dropped (protected by mu)
 	written       int64         // total messages accepted by Write (protected by mu)
@@ -170,13 +181,14 @@ type SlabWriterBuilder struct {
 }
 
 // NewSlabWriter returns a builder for a SlabWriter that will write to w.
-// Call Build to create the SlabWriter. Default slab size is 4 KB and
-// default slab count is 4.
+// Call Build to create the SlabWriter. Default slab size is 4 KB,
+// default slab count is 4, and errors are reported to os.Stderr.
 func NewSlabWriter(w io.Writer) *SlabWriterBuilder {
 	return &SlabWriterBuilder{
 		w:         w,
 		slabSize:  defaultSlabSize,
 		slabCount: defaultSlabCount,
+		errW:      os.Stderr,
 	}
 }
 
@@ -214,10 +226,9 @@ func (b *SlabWriterBuilder) DropOnFull() *SlabWriterBuilder {
 	return b
 }
 
-// ErrorWriter sets where I/O errors are reported. When the background
-// goroutine fails to write a slab, it formats the error and writes it
-// to w. By default errors are silently discarded — pass os.Stderr here
-// if you want to know about write failures.
+// ErrorWriter sets where errors are reported: the first of a run of
+// failed slab writes and the recovery after it, and a Write or Flush
+// after Close. Default is os.Stderr; pass io.Discard or nil to drop them.
 func (b *SlabWriterBuilder) ErrorWriter(w io.Writer) *SlabWriterBuilder {
 	b.errW = w
 	return b
@@ -263,9 +274,13 @@ func (b *SlabWriterBuilder) Build() *SlabWriter {
 // message does not fit in the remaining slab space, an early swap puts it
 // in a fresh slab. Messages larger than slabSize get a dedicated buffer.
 //
-// Write is safe for concurrent use. It must not be called after Close.
+// Write is safe for concurrent use. After Close it returns ErrClosed.
 func (sb *SlabWriter) Write(p []byte) (int, error) {
 	sb.mu.Lock()
+	if sb.closed {
+		sb.mu.Unlock()
+		return 0, sb.useAfterClose("Write")
+	}
 	sb.written++
 	if sb.dropOnFull {
 		sb.msgCount++
@@ -297,10 +312,14 @@ func (sb *SlabWriter) Write(p []byte) (int, error) {
 
 // Flush enqueues the current partial slab for writing by the background
 // I/O goroutine. It returns immediately without waiting for the write to
-// complete — if you need a durable flush, use Close instead. Must not be
-// called after Close.
+// complete — if you need a durable flush, use Close instead. After
+// Close it returns ErrClosed.
 func (sb *SlabWriter) Flush() error {
 	sb.mu.Lock()
+	if sb.closed {
+		sb.mu.Unlock()
+		return sb.useAfterClose("Flush")
+	}
 	if sb.pos > 0 {
 		sb.swapSlab()
 	}
@@ -318,17 +337,22 @@ func (sb *SlabWriter) Sync() error {
 // I/O goroutine, and calls Flush + Sync on the underlying Writer. Safe
 // to call multiple times — subsequent calls return the same error.
 func (sb *SlabWriter) Close() error {
-	sb.closeOnce.Do(func() {
-		sb.mu.Lock()
-		if sb.pos > 0 {
-			// Non-blocking: current slab is not counted in full or pool,
-			// so at least one slot in full is always free.
-			sb.full <- sb.current[:sb.pos]
-		}
+	sb.mu.Lock()
+	if sb.closed {
+		// Another Close got here first; wait until it has drained.
 		sb.mu.Unlock()
-		close(sb.stop)
 		<-sb.done
-	})
+		return sb.closeErr
+	}
+	sb.closed = true
+	if sb.pos > 0 {
+		// Non-blocking: current slab is not counted in full or pool,
+		// so at least one slot in full is always free.
+		sb.full <- sb.current[:sb.pos]
+	}
+	sb.mu.Unlock()
+	close(sb.stop)
+	<-sb.done
 	return sb.closeErr
 }
 
@@ -541,8 +565,21 @@ func (sb *SlabWriter) reportOK() {
 	sb.errCount = 0
 }
 
+// useAfterClose reports the first use after Close to the error writer
+// and returns ErrClosed. Call it without holding sb.mu, so a slow error
+// writer does not hold up other callers.
+func (sb *SlabWriter) useAfterClose(op string) error {
+	if sb.closedSeen.CompareAndSwap(false, true) && sb.errW != nil {
+		sb.safeReport("logf: SlabWriter: %s after Close, data is lost\n", op)
+	}
+	return ErrClosed
+}
+
 // safeReport writes to errW, recovering from panics to avoid crashing ioLoop.
+// errMu serializes reports from ioLoop and from a use after Close.
 func (sb *SlabWriter) safeReport(format string, args ...any) {
+	sb.errMu.Lock()
+	defer sb.errMu.Unlock()
 	defer func() { _ = recover() }()
 	fmt.Fprintf(sb.errW, format, args...)
 }
@@ -559,3 +596,10 @@ func (sb *SlabWriter) drain() {
 		}
 	}
 }
+
+// closedError is the type of ErrClosed. Its Is method makes errors.Is
+// treat it as fs.ErrClosed.
+type closedError struct{}
+
+func (closedError) Error() string        { return "logf: SlabWriter used after Close" }
+func (closedError) Is(target error) bool { return target == fs.ErrClosed }

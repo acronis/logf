@@ -427,8 +427,14 @@ func (f *jsonEncoder) encodeBag(bag *Bag) {
 }
 
 func (f *jsonEncoder) EncodeFieldAny(k string, v interface{}) {
+	mark := f.buf.Len()
 	f.addKey(k)
-	f.EncodeTypeAny(v)
+	if err := f.encodeAny(v); err != nil {
+		// Drop the key and report the error in its own field instead, so
+		// the field never holds a value of an unexpected type.
+		f.buf.Data = f.buf.Data[:mark]
+		encodeCallbackError(f, k, err)
+	}
 }
 
 func (f *jsonEncoder) EncodeFieldBool(k string, v bool) {
@@ -479,12 +485,16 @@ func (f *jsonEncoder) EncodeFieldTime(k string, v time.Time) {
 
 func (f *jsonEncoder) EncodeFieldArray(k string, v ArrayEncoder) {
 	f.addKey(k)
-	f.EncodeTypeArray(v)
+	if err := f.encodeArray(v); err != nil {
+		encodeCallbackError(f, k, err)
+	}
 }
 
 func (f *jsonEncoder) EncodeFieldObject(k string, v ObjectEncoder) {
 	f.addKey(k)
-	f.EncodeTypeObject(v)
+	if err := f.encodeObject(v); err != nil {
+		encodeCallbackError(f, k, err)
+	}
 }
 
 func (f *jsonEncoder) EncodeFieldGroup(k string, fs []Field) {
@@ -524,13 +534,30 @@ func (f *jsonEncoder) EncodeFieldDurations(k string, v []time.Duration) {
 	f.EncodeTypeDurations(v)
 }
 
+// EncodeTypeAny writes v as an array element. An element has no key to
+// report an error under, so a value that fails to marshal is written as a
+// string with the error.
 func (f *jsonEncoder) EncodeTypeAny(v interface{}) {
+	if err := f.encodeAny(v); err != nil {
+		f.buf.AppendString(`"<logf: `)
+		_ = EscapeString(f.buf, err.Error())
+		f.buf.AppendString(`>"`)
+	}
+}
+
+// encodeAny writes v with encoding/json. On error nothing but the
+// separator is written.
+func (f *jsonEncoder) encodeAny(v interface{}) error {
+	f.appendSeparator()
 	e := json.NewEncoder(f.buf)
-	_ = e.Encode(v)
+	if err := e.Encode(v); err != nil {
+		return err
+	}
 
 	if !f.empty() && f.buf.Back() == '\n' {
 		f.buf.Data = f.buf.Data[0 : f.buf.Len()-1]
 	}
+	return nil
 }
 
 func (f *jsonEncoder) EncodeTypeUnsafeBytes(v unsafe.Pointer) {
@@ -630,17 +657,33 @@ func (f *jsonEncoder) EncodeTypeDurations(v []time.Duration) {
 }
 
 func (f *jsonEncoder) EncodeTypeArray(v ArrayEncoder) {
-	f.appendSeparator()
-	f.buf.AppendByte('[')
-	_ = v.EncodeLogfArray(f)
-	f.buf.AppendByte(']')
+	_ = f.encodeArray(v)
 }
 
 func (f *jsonEncoder) EncodeTypeObject(v ObjectEncoder) {
+	_ = f.encodeObject(v)
+}
+
+func (f *jsonEncoder) encodeArray(v ArrayEncoder) error {
+	f.appendSeparator()
+	f.buf.AppendByte('[')
+	err := v.EncodeLogfArray(f)
+	f.buf.AppendByte(']')
+	return err
+}
+
+func (f *jsonEncoder) encodeObject(v ObjectEncoder) error {
 	f.appendSeparator()
 	f.buf.AppendByte('{')
-	_ = v.EncodeLogfObject(f)
+	err := v.EncodeLogfObject(f)
 	f.buf.AppendByte('}')
+	return err
+}
+
+// encodeCallbackError reports an error returned by an ObjectEncoder or
+// ArrayEncoder as a string field named key+"Error" next to the value.
+func encodeCallbackError(enc FieldEncoder, key string, err error) {
+	enc.EncodeFieldString(key+"Error", err.Error())
 }
 
 func (f *jsonEncoder) appendSeparator() {

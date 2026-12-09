@@ -29,7 +29,7 @@ func TestLoggerCallerSpecifiedByDefault(t *testing.T) {
 	logger.Error(ctx, "")
 	assert.NotZero(t, w.Entry.CallerPC)
 	file, _ := callerFrame(w.Entry.CallerPC)
-	assert.Equal(t, "logf/logger_test.go", fileWithPackage(file))
+	assert.Equal(t, pkgDir+"/logger_test.go", fileWithPackage(file))
 }
 
 func TestLoggerCallerDisabled(t *testing.T) {
@@ -413,7 +413,7 @@ func TestLogDepth(t *testing.T) {
 	// CallerPC should point to this test function.
 	assert.NotZero(t, w.Entry.CallerPC)
 	file, _ := callerFrame(w.Entry.CallerPC)
-	assert.Equal(t, "logf/logger_test.go", fileWithPackage(file))
+	assert.Equal(t, pkgDir+"/logger_test.go", fileWithPackage(file))
 }
 
 func TestLogDepthFilteredByLevel(t *testing.T) {
