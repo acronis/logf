@@ -3,7 +3,6 @@ package logf
 import (
 	"io"
 	"os"
-	"syscall"
 )
 
 // Writer extends io.Writer with Flush and Sync — the two operations
@@ -20,8 +19,12 @@ type Writer interface {
 // WriterFromIO upgrades a plain io.Writer to a Writer. If w already
 // implements Writer, it is returned as-is — no wrapping overhead.
 // Otherwise, the wrapper discovers Flush and Sync capabilities from
-// the underlying type:
-//   - Sync calls w.Sync() if available (e.g. *os.File)
+// the underlying type. Wrapping calls none of Write, Flush or Sync; for
+// an *os.File it calls Stat once:
+//   - Sync calls w.Sync() if available (e.g. *os.File). Sync is a no-op
+//     for an *os.File that is a pipe, a socket or a character device
+//     (a terminal, /dev/null): syncing those fails, with a different
+//     error on each OS
 //   - Flush calls w.Flush() if available (e.g. *bufio.Writer)
 //   - Missing methods become no-ops
 func WriterFromIO(w io.Writer) Writer {
@@ -70,16 +73,14 @@ func asSyncer(w io.Writer) syncer {
 	if !ok {
 		return nil
 	}
-	// Probe: if Sync fails with EINVAL or ENOTSUP the writer is bound
-	// to a special file (pipe, socket) that doesn't support fsync.
-	// Disable future syncs.
-	if err := s.Sync(); err != nil {
-		if pathErr, ok := err.(*os.PathError); ok {
-			if errno, ok := pathErr.Err.(syscall.Errno); ok {
-				if errno == syscall.EINVAL || errno == syscall.ENOTSUP {
-					return nil
-				}
-			}
+	// File.Sync on a pipe, a socket or a terminal fails, with a different
+	// error on each OS (EINVAL on Linux; ENOTTY or EBADF on macOS, where
+	// EBADF also means a closed file). Decide by the file type instead.
+	// If Stat fails, keep Sync so that its error is reported.
+	if f, ok := w.(*os.File); ok {
+		const unsyncable = os.ModeNamedPipe | os.ModeSocket | os.ModeCharDevice
+		if fi, err := f.Stat(); err == nil && fi.Mode()&unsyncable != 0 {
+			return nil
 		}
 	}
 	return s
