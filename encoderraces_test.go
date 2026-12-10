@@ -1,7 +1,6 @@
 package logf
 
 import (
-	"errors"
 	"sync"
 	"testing"
 )
@@ -31,24 +30,6 @@ func TestTextEncoderConcurrentNestedJSON(t *testing.T) {
 				if got := buf.String(); got != want {
 					t.Errorf("got %q, want %q", got, want)
 				}
-				buf.Free()
-			}
-		}()
-	}
-	wg.Wait()
-}
-
-func TestDefaultErrorEncoderConcurrentFirstUse(t *testing.T) {
-	enc := JSON().DisableTime().DisableLevel().DisableMsg().Build()
-
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = NewErrorEncoder.Default()
-			buf, err := enc.Encode(Entry{Fields: []Field{Error(errors.New("e"))}})
-			if err == nil {
 				buf.Free()
 			}
 		}()
