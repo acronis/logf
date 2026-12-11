@@ -154,26 +154,22 @@ func (b *TextEncoderBuilder) Build() Encoder {
 
 func buildTextEncoder(cfg TextEncoderConfig) Encoder {
 	cfg = cfg.WithDefaults()
-	// Template JSON encoder for nested object/array/any rendering. Every
-	// text encoder clone gets its own copy, since a JSON encoder keeps the
-	// buffer it writes to. It never encodes Bags, so it takes no cache slot.
-	jsonTEF := newJSONEncoder(JSONEncoderConfig{
-		EncodeTime:     cfg.EncodeTime,
-		EncodeDuration: cfg.EncodeDuration,
-		EncodeError:    cfg.EncodeError,
-	}, 0)
 	enc := &textEncoder{
 		TextEncoderConfig: cfg,
 		slot:              AllocEncoderSlot(),
 		eseq:              escSeq{noColor: cfg.NoColor},
-		jsonTEF:           jsonTEF,
+		json: jsonEncoder{JSONEncoderConfig: JSONEncoderConfig{
+			EncodeTime:     cfg.EncodeTime,
+			EncodeDuration: cfg.EncodeDuration,
+			EncodeError:    cfg.EncodeError,
+		}.WithDefaults()},
 	}
 	enc.pool = &sync.Pool{New: func() any {
 		return &textEncoder{
 			TextEncoderConfig: enc.TextEncoderConfig,
 			slot:              enc.slot,
 			eseq:              enc.eseq,
-			jsonTEF:           enc.jsonTEF.(Encoder).Clone().(TypeEncoderFactory),
+			json:              jsonEncoder{JSONEncoderConfig: enc.json.JSONEncoderConfig},
 		}
 	}}
 	return enc
@@ -187,7 +183,6 @@ type textEncoder struct {
 	buf          *Buffer
 	startBufLen  int
 	eseq         escSeq
-	jsonTEF      TypeEncoderFactory
 	fieldSepDone bool
 	groupDepth   int
 	groupPrefix  []byte
@@ -196,6 +191,12 @@ type textEncoder struct {
 	// inside groups opened by the context Bag: its keys then carry a
 	// prefix that does not belong to the logger Bag.
 	noCache bool
+
+	// json writes nested objects, arrays and Any values as JSON into buf.
+	// It is a value owned by this textEncoder, so it is never shared with
+	// another clone. It only encodes values, never an Entry or a Bag, so it
+	// has no pool and no cache slot.
+	json jsonEncoder
 }
 
 func (f *textEncoder) Clone() Encoder {
@@ -204,7 +205,7 @@ func (f *textEncoder) Clone() Encoder {
 		slot:              f.slot,
 		pool:              f.pool,
 		eseq:              f.eseq,
-		jsonTEF:           f.jsonTEF.(Encoder).Clone().(TypeEncoderFactory),
+		json:              jsonEncoder{JSONEncoderConfig: f.json.JSONEncoderConfig},
 	}
 }
 
@@ -215,6 +216,7 @@ func (f *textEncoder) Encode(e Entry) (*Buffer, error) {
 	err := clone.encode(buf, e)
 
 	clone.buf = nil
+	clone.json.buf = nil
 	clone.groupPrefix = clone.groupPrefix[:0]
 	clone.groupDepth = 0
 	clone.fieldSepDone = false
@@ -379,7 +381,7 @@ func (f *textEncoder) TypeEncoder(buf *Buffer) TypeEncoder {
 }
 
 func (f *textEncoder) EncodeTypeAny(v interface{}) {
-	f.jsonTypeEncoder().EncodeTypeAny(v)
+	f.jsonAt().EncodeTypeAny(v)
 }
 
 func (f *textEncoder) EncodeTypeBool(v bool) {
@@ -492,19 +494,20 @@ func (f *textEncoder) EncodeTypeDurations(v []time.Duration) {
 }
 
 func (f *textEncoder) EncodeTypeArray(v ArrayEncoder) {
-	f.jsonTypeEncoder().EncodeTypeArray(v)
+	f.jsonAt().EncodeTypeArray(v)
 }
 
 func (f *textEncoder) EncodeTypeObject(v ObjectEncoder) {
-	f.jsonTypeEncoder().EncodeTypeObject(v)
+	f.jsonAt().EncodeTypeObject(v)
 }
 
-// jsonTypeEncoder returns a JSON TypeEncoder writing to f.buf.
-// Used for nested objects/arrays where JSON is more readable than key=value.
-// The JSON encoder keeps the buffer it writes to, so every text encoder
-// clone has its own.
-func (f *textEncoder) jsonTypeEncoder() TypeEncoder {
-	return f.jsonTEF.TypeEncoder(f.buf)
+// jsonAt points f.json at the current end of f.buf and returns it, for
+// nested objects and arrays where JSON reads better than key=value. The
+// value it writes next is the first one, so it gets no leading comma.
+func (f *textEncoder) jsonAt() *jsonEncoder {
+	f.json.buf = f.buf
+	f.json.startBufLen = f.buf.Len()
+	return &f.json
 }
 
 func (f *textEncoder) EncodeTypeUnsafeBytes(v unsafe.Pointer) {
@@ -544,7 +547,7 @@ func (f *textEncoder) EncodeFieldAny(k string, v interface{}) {
 	}
 	mark := f.buf.Len()
 	f.addKey(k)
-	if err := f.jsonTypeEncoder().(*jsonEncoder).encodeAny(v); err != nil {
+	if err := f.jsonAt().encodeAny(v); err != nil {
 		// Drop the key and report the error in its own field instead.
 		f.buf.Data = f.buf.Data[:mark]
 		encodeCallbackError(f, k, err)
@@ -574,7 +577,7 @@ func (f *textEncoder) EncodeFieldDurations(k string, v []time.Duration) {
 }
 func (f *textEncoder) EncodeFieldArray(k string, v ArrayEncoder) {
 	f.addKey(k)
-	if err := f.jsonTypeEncoder().(*jsonEncoder).encodeArray(v); err != nil {
+	if err := f.jsonAt().encodeArray(v); err != nil {
 		encodeCallbackError(f, k, err)
 	}
 }
@@ -587,7 +590,7 @@ func (f *textEncoder) EncodeFieldObject(k string, v ObjectEncoder) {
 		return
 	}
 	f.addKey(k)
-	if err := f.jsonTypeEncoder().(*jsonEncoder).encodeObject(v); err != nil {
+	if err := f.jsonAt().encodeObject(v); err != nil {
 		encodeCallbackError(f, k, err)
 	}
 }
