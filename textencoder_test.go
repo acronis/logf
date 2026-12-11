@@ -598,8 +598,8 @@ func (customErrorObject) EncodeLogfObject(e FieldEncoder) error {
 
 // TestTextEncoderNestedCustomEncoders pins that the duration and error
 // encoders configured on the text encoder also format durations and errors
-// inside nested objects and arrays. Any values go through encoding/json,
-// which does not use them.
+// inside nested objects and arrays. Maps passed through Any go through
+// encoding/json, which does not use them.
 func TestTextEncoderNestedCustomEncoders(t *testing.T) {
 	duration := func(d time.Duration, te TypeEncoder) {
 		te.EncodeTypeString("DUR<" + d.String() + ">")
