@@ -154,8 +154,9 @@ func (b *TextEncoderBuilder) Build() Encoder {
 
 func buildTextEncoder(cfg TextEncoderConfig) Encoder {
 	cfg = cfg.WithDefaults()
-	// Shared JSON encoder for nested object/array/any rendering.
-	// It never encodes Bags, so it takes no cache slot.
+	// Template JSON encoder for nested object/array/any rendering. Every
+	// text encoder clone gets its own copy, since a JSON encoder keeps the
+	// buffer it writes to. It never encodes Bags, so it takes no cache slot.
 	jsonTEF := newJSONEncoder(JSONEncoderConfig{
 		EncodeTime:     cfg.EncodeTime,
 		EncodeDuration: cfg.EncodeDuration,
@@ -172,7 +173,7 @@ func buildTextEncoder(cfg TextEncoderConfig) Encoder {
 			TextEncoderConfig: enc.TextEncoderConfig,
 			slot:              enc.slot,
 			eseq:              enc.eseq,
-			jsonTEF:           enc.jsonTEF,
+			jsonTEF:           enc.jsonTEF.(Encoder).Clone().(TypeEncoderFactory),
 		}
 	}}
 	return enc
@@ -203,6 +204,7 @@ func (f *textEncoder) Clone() Encoder {
 		slot:              f.slot,
 		pool:              f.pool,
 		eseq:              f.eseq,
+		jsonTEF:           f.jsonTEF.(Encoder).Clone().(TypeEncoderFactory),
 	}
 }
 
@@ -499,6 +501,8 @@ func (f *textEncoder) EncodeTypeObject(v ObjectEncoder) {
 
 // jsonTypeEncoder returns a JSON TypeEncoder writing to f.buf.
 // Used for nested objects/arrays where JSON is more readable than key=value.
+// The JSON encoder keeps the buffer it writes to, so every text encoder
+// clone has its own.
 func (f *textEncoder) jsonTypeEncoder() TypeEncoder {
 	return f.jsonTEF.TypeEncoder(f.buf)
 }
