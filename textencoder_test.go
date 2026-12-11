@@ -569,3 +569,78 @@ func TestTextEncoderNestedGolden(t *testing.T) {
 		})
 	}
 }
+
+type customEncodersObject struct{}
+
+func (customEncodersObject) EncodeLogfObject(e FieldEncoder) error {
+	e.EncodeFieldDuration("d", time.Second)
+	e.EncodeFieldError("err", errors.New("boom"))
+	e.EncodeFieldArray("arr", customEncodersArray{})
+	e.EncodeFieldAny("any", map[string]time.Duration{"d": time.Second})
+	return nil
+}
+
+type customEncodersArray struct{}
+
+func (customEncodersArray) EncodeLogfArray(e TypeEncoder) error {
+	e.EncodeTypeDuration(time.Millisecond)
+	e.EncodeTypeDurations([]time.Duration{time.Second})
+	e.EncodeTypeObject(customErrorObject{})
+	return nil
+}
+
+type customErrorObject struct{}
+
+func (customErrorObject) EncodeLogfObject(e FieldEncoder) error {
+	e.EncodeFieldError("e", errors.New("inner"))
+	return nil
+}
+
+// TestTextEncoderNestedCustomEncoders pins that the duration and error
+// encoders configured on the text encoder also format durations and errors
+// inside nested objects and arrays. Any values go through encoding/json,
+// which does not use them.
+func TestTextEncoderNestedCustomEncoders(t *testing.T) {
+	duration := func(d time.Duration, te TypeEncoder) {
+		te.EncodeTypeString("DUR<" + d.String() + ">")
+	}
+	errEnc := func(k string, err error, fe FieldEncoder) {
+		fe.EncodeFieldString(k+"_msg", "ERR<"+err.Error()+">")
+		fe.EncodeFieldInt64(k+"_len", int64(len(err.Error())))
+	}
+	enc := Text().NoColor().DisableTime().DisableLevel().
+		EncodeDuration(duration).EncodeError(errEnc).Build()
+
+	testCases := []struct {
+		name   string
+		entry  Entry
+		golden string
+	}{
+		{
+			"Object",
+			Entry{Fields: []Field{Object("o", customEncodersObject{})}},
+			`› o={"d":"DUR<1s>","err_msg":"ERR<boom>","err_len":4,"arr":["DUR<1ms>",["DUR<1s>"],{"e_msg":"ERR<inner>","e_len":5}],"any":{"d":1000000000}}` + "\n",
+		},
+		{
+			"Array",
+			Entry{Fields: []Field{Array("a", customEncodersArray{})}},
+			`› a=["DUR<1ms>",["DUR<1s>"],{"e_msg":"ERR<inner>","e_len":5}]` + "\n",
+		},
+		{
+			"Any",
+			Entry{Fields: []Field{Any("m", map[string]time.Duration{"d": time.Second})}},
+			`› m={"d":1000000000}` + "\n",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, e := range []Encoder{enc, enc.Clone()} {
+				b, err := e.Encode(tc.entry)
+				require.NoError(t, err)
+				assert.Equal(t, tc.golden, b.String())
+				b.Free()
+			}
+		})
+	}
+}
