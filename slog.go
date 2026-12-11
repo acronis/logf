@@ -91,7 +91,7 @@ func (h *slogHandler) collectRecordFields(r slog.Record) []Field {
 
 	fields := make([]Field, 0, r.NumAttrs())
 	r.Attrs(func(a slog.Attr) bool {
-		if f := attrToField(a); f.Key != "" || f.Type == FieldTypeGroup {
+		if f, ok := attrToField(a); ok {
 			fields = append(fields, f)
 		}
 
@@ -114,11 +114,13 @@ func slogLevelToLogf(l slog.Level) Level {
 	}
 }
 
-func attrToField(a slog.Attr) Field {
+// attrToField converts a to a Field. It returns false for attributes a
+// slog.Handler must ignore: the zero Attr and groups with no attributes.
+func attrToField(a slog.Attr) (Field, bool) {
 	a.Value = a.Value.Resolve()
 
 	if a.Equal(slog.Attr{}) {
-		return Field{}
+		return Field{}, false
 	}
 
 	key := a.Key
@@ -129,40 +131,41 @@ func attrToField(a slog.Attr) Field {
 		if v.Bool() {
 			val = 1
 		}
-		return Field{Key: key, Type: FieldTypeBool, Val: val}
+		return Field{Key: key, Type: FieldTypeBool, Val: val}, true
 	case slog.KindInt64:
-		return Field{Key: key, Type: FieldTypeInt64, Val: v.Int64()}
+		return Field{Key: key, Type: FieldTypeInt64, Val: v.Int64()}, true
 	case slog.KindUint64:
-		return Field{Key: key, Type: FieldTypeUint64, Val: int64(v.Uint64())}
+		return Field{Key: key, Type: FieldTypeUint64, Val: int64(v.Uint64())}, true
 	case slog.KindFloat64:
-		return Field{Key: key, Type: FieldTypeFloat64, Val: int64(math.Float64bits(v.Float64()))}
+		return Field{Key: key, Type: FieldTypeFloat64, Val: int64(math.Float64bits(v.Float64()))}, true
 	case slog.KindString:
 		s := v.String()
-		return Field{Key: key, Type: FieldTypeBytesToString, Ptr: unsafe.Pointer(unsafe.StringData(s)), Val: int64(len(s))}
+		return Field{Key: key, Type: FieldTypeBytesToString, Ptr: unsafe.Pointer(unsafe.StringData(s)), Val: int64(len(s))}, true
 	case slog.KindTime:
 		t := v.Time()
-		return Field{Key: key, Type: FieldTypeTime, Val: t.UnixNano(), Any: t.Location()}
+		return Field{Key: key, Type: FieldTypeTime, Val: t.UnixNano(), Any: t.Location()}, true
 	case slog.KindDuration:
-		return Field{Key: key, Type: FieldTypeDuration, Val: int64(v.Duration())}
+		return Field{Key: key, Type: FieldTypeDuration, Val: int64(v.Duration())}, true
 	case slog.KindGroup:
 		return groupAttrToField(key, v.Group())
 	default:
-		return Any(key, v.Any())
+		return Any(key, v.Any()), true
 	}
 }
 
-func groupAttrToField(key string, attrs []slog.Attr) Field {
-	if len(attrs) == 0 {
-		return Field{}
+func groupAttrToField(key string, attrs []slog.Attr) (Field, bool) {
+	fields := convertAttrs(attrs)
+	if len(fields) == 0 {
+		return Field{}, false
 	}
 
-	return Group(key, convertAttrs(attrs)...)
+	return Group(key, fields...), true
 }
 
 func convertAttrs(attrs []slog.Attr) []Field {
 	fields := make([]Field, 0, len(attrs))
 	for _, a := range attrs {
-		if f := attrToField(a); f.Key != "" || f.Type == FieldTypeGroup {
+		if f, ok := attrToField(a); ok {
 			fields = append(fields, f)
 		}
 	}
