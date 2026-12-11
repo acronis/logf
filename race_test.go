@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // The tests in this file share one encoder, logger or slog.Logger between
@@ -18,7 +19,10 @@ import (
 // encodes with. Every field kind is written three ways: as a per-call
 // field, from a Logger Bag and from a context Bag, with groups. Each Bag
 // is encoded many times by the same encoder, which takes it through the
-// cache paths: first encode, store, hit.
+// cache paths: first encode, store, hit. The same Bags are also encoded
+// by more encoders than a Bag has cache slots, so cache entries for
+// several slots are published concurrently and the encoders left without
+// a slot fall back to encoding.
 
 const (
 	raceGoroutines = 8
@@ -120,6 +124,9 @@ func TestRaceEncoders(t *testing.T) {
 					t.Run("Clone", func(t *testing.T) {
 						raceEncode(t, re, rf.mk, func(enc Encoder) Encoder { return enc.Clone() })
 					})
+					t.Run("CloneDirect", func(t *testing.T) {
+						raceCloneDirect(t, re, rf.mk)
+					})
 					t.Run("Logger", func(t *testing.T) {
 						raceLogger(t, re, rf.mk)
 					})
@@ -136,25 +143,26 @@ func TestRaceEncoders(t *testing.T) {
 	}
 }
 
+func TestRaceSharedBags(t *testing.T) {
+	if len(raceEncoders) <= maxCacheSlots {
+		t.Fatalf("%d encoders do not overflow %d cache slots", len(raceEncoders), maxCacheSlots)
+	}
+	for _, rf := range raceFields {
+		t.Run(rf.name, func(t *testing.T) {
+			raceSharedBags(t, rf.mk)
+		})
+	}
+}
+
 // raceEncode encodes raceEntries through one shared encoder from all
 // goroutines. Each goroutine encodes with use(shared), called once per
 // entry, and compares the output with what a separate encoder of the same
 // kind gives for an equal entry encoded on its own.
 func raceEncode(t *testing.T, re raceEncoder, mk func() Field, use func(Encoder) Encoder) {
-	ref := re.build()
-	want := make([]string, 0)
-	for _, e := range raceEntries(mk) {
-		buf, err := ref.Encode(e)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want = append(want, buf.String())
-		buf.Free()
-	}
-
+	want := raceWant(t, re, mk)
 	shared := re.build()
 	entries := raceEntries(mk)
-	raceRun(func() {
+	raceRun(func(int) {
 		for r := 0; r < raceRounds; r++ {
 			for i, e := range entries {
 				buf, err := use(shared).Encode(e)
@@ -171,9 +179,75 @@ func raceEncode(t *testing.T, re raceEncoder, mk func() Field, use func(Encoder)
 	})
 }
 
+// raceSharedBags encodes the same raceEntries through one encoder of every
+// kind in raceEncoders from all goroutines, each goroutine starting with a
+// different encoder. Output is compared per encoder kind as in raceEncode.
+func raceSharedBags(t *testing.T, mk func() Field) {
+	want := make([][]string, len(raceEncoders))
+	shared := make([]Encoder, len(raceEncoders))
+	for k, re := range raceEncoders {
+		want[k] = raceWant(t, re, mk)
+		shared[k] = re.build()
+	}
+	entries := raceEntries(mk)
+	raceRun(func(g int) {
+		for r := 0; r < raceRounds; r++ {
+			for j := range shared {
+				k := (g + j) % len(shared)
+				for i, e := range entries {
+					buf, err := shared[k].Encode(e)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if got := buf.String(); got != want[k][i] {
+						t.Errorf("%s, entry %d:\ngot  %q\nwant %q", raceEncoders[k].name, i, got, want[k][i])
+					}
+					buf.Free()
+				}
+			}
+		}
+	})
+}
+
+// raceCloneDirect writes through clones of one shared encoder, each used
+// by one goroutine as a TypeEncoderFactory and FieldEncoder on a private
+// buffer, the way an encoder uses its clones. Encode would take a clone
+// from the shared pool instead, so only this path reaches state a clone
+// was given by Clone. Output is compared with a clone of a separate
+// encoder of the same kind.
+func raceCloneDirect(t *testing.T, re raceEncoder, mk func() Field) {
+	want := raceWriteClone(re.build().Clone(), mk)
+	shared := re.build()
+	raceRun(func(int) {
+		for r := 0; r < raceRounds; r++ {
+			if got := raceWriteClone(shared.Clone(), mk); got != want {
+				t.Errorf("got  %q\nwant %q", got, want)
+			}
+		}
+	})
+}
+
+// raceWant returns what a fresh encoder of kind re gives for each entry of
+// raceEntries(mk), with Bags no other encoder has seen.
+func raceWant(t *testing.T, re raceEncoder, mk func() Field) []string {
+	ref := re.build()
+	var want []string
+	for _, e := range raceEntries(mk) {
+		buf, err := ref.Encode(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, buf.String())
+		buf.Free()
+	}
+	return want
+}
+
 // raceEntries returns entries carrying the field mk builds per call, from
 // a Logger Bag, from a context Bag, from both, and from Bags that end in
-// groups with no fields. Logger Bags share a parent node.
+// groups with no fields, with and without per-call fields. Logger Bags
+// share a parent node.
 func raceEntries(mk func() Field) []Entry {
 	root := NewBag(String("service", "api"), mk())
 	loggerBag := root.With(mk()).WithGroup("lg").With(mk()).WithGroup("lg2").With(mk(), Int("n", 1))
@@ -192,6 +266,8 @@ func raceEntries(mk func() Field) []Entry {
 	add(nil, ctxBag, mk())
 	add(loggerBag, ctxBag, mk(), Group("g", mk()))
 	add(root.WithGroup("empty"), NewBag(mk()).WithGroup("e1").WithGroup("e2"), mk())
+	add(root.WithGroup("empty"), NewBag(mk()).WithGroup("e1").WithGroup("e2"))
+	add(NewBag().WithGroup("empty"), NewBag(mk()).WithGroup("e1").WithGroup("e2"))
 	return entries
 }
 
@@ -209,7 +285,7 @@ func raceLogger(t *testing.T, re raceEncoder, mk func() Field) {
 	ctx = With(ctx, mk())
 	bg := context.Background()
 
-	raceRun(func() {
+	raceRun(func(int) {
 		for r := 0; r < raceRounds; r++ {
 			base.Info(bg, "plain", mk())
 			named.Warn(ctx, "named", mk(), Group("g", mk()))
@@ -232,7 +308,7 @@ func raceSlog(t *testing.T, re raceEncoder) {
 		With("err", errors.New("slog error"), "obj", raceObject{depth: 1})
 	ctx := With(context.Background(), String("trace", "t1"), Any("m", map[string]int{"k": 1}))
 
-	raceRun(func() {
+	raceRun(func(int) {
 		for r := 0; r < raceRounds; r++ {
 			sl.InfoContext(ctx, "slog",
 				slog.Bool("bool", true),
@@ -263,7 +339,7 @@ type raceLineChecker struct {
 }
 
 func (w *raceLineChecker) Write(p []byte) (int, error) {
-	if bytes.IndexByte(p, '\n') != len(p)-1 {
+	if len(p) == 0 || bytes.IndexByte(p, '\n') != len(p)-1 {
 		w.t.Errorf("write is not one line: %q", p)
 	}
 	if w.jsonOutput && !json.Valid(p) {
@@ -317,6 +393,8 @@ func (a raceArray) EncodeLogfArray(e TypeEncoder) error {
 	e.EncodeTypeInts64([]int64{1, 2})
 	e.EncodeTypeFloats64([]float64{0.5})
 	e.EncodeTypeDurations([]time.Duration{time.Millisecond})
+	unsafeBytes := []byte("unsafe bytes")
+	e.EncodeTypeUnsafeBytes(unsafe.Pointer(&unsafeBytes))
 	if a.depth > 0 {
 		e.EncodeTypeArray(raceArray{depth: a.depth - 1})
 		e.EncodeTypeObject(raceObject{depth: a.depth - 1})
@@ -333,6 +411,19 @@ type raceStringer struct{}
 
 func (raceStringer) String() string { return "stringer value" }
 
+// raceWriteClone writes a field built by mk, an object, an array and an
+// Any value through enc, a clone, into a new buffer and returns the text.
+func raceWriteClone(enc Encoder, mk func() Field) string {
+	buf := GetBuffer()
+	defer buf.Free()
+	te := enc.(TypeEncoderFactory).TypeEncoder(buf)
+	mk().Accept(te.(FieldEncoder))
+	te.EncodeTypeObject(raceObject{depth: 1})
+	te.EncodeTypeArray(raceArray{depth: 1})
+	te.EncodeTypeAny(map[string]int{"k": 1})
+	return buf.String()
+}
+
 // allRaceFields returns a Group with a field of every kind in raceFields.
 func allRaceFields() Field {
 	fs := make([]Field, 0, len(raceFields))
@@ -342,18 +433,18 @@ func allRaceFields() Field {
 	return Group("all", fs...)
 }
 
-// raceRun runs fn on raceGoroutines goroutines released together and
-// waits for all of them.
-func raceRun(fn func()) {
+// raceRun runs fn on raceGoroutines goroutines released together, passing
+// each its index, and waits for all of them.
+func raceRun(fn func(g int)) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := 0; i < raceGoroutines; i++ {
 		wg.Add(1)
-		go func() {
+		go func(g int) {
 			defer wg.Done()
 			<-start
-			fn()
-		}()
+			fn(g)
+		}(i)
 	}
 	close(start)
 	wg.Wait()
