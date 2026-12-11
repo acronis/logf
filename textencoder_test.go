@@ -1,6 +1,7 @@
 package logf
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -451,4 +452,195 @@ func TestTextEncoderBuilderCustomEncoders(t *testing.T) {
 	assert.Contains(t, got, "CUSTOM_DUR")
 	assert.Contains(t, got, "CUSTOM_CALLER")
 	assert.Contains(t, got, "CUSTOM_ERR:oops")
+}
+
+type nestedTestObject struct{}
+
+func (nestedTestObject) EncodeLogfObject(e FieldEncoder) error {
+	e.EncodeFieldString("s", "a \"q\"")
+	e.EncodeFieldDuration("d", time.Second)
+	e.EncodeFieldTime("t", time.Unix(320000000, 0).UTC())
+	e.EncodeFieldError("err", errors.New("boom"))
+	e.EncodeFieldObject("inner", &testObjectEncoder{})
+	e.EncodeFieldArray("arr", nestedTestArray{})
+	e.EncodeFieldAny("m", map[string]int{"b": 2, "a": 1})
+	e.EncodeFieldStrings("ss", []string{"x", "y"})
+	return nil
+}
+
+type nestedTestArray struct{}
+
+func (nestedTestArray) EncodeLogfArray(e TypeEncoder) error {
+	e.EncodeTypeInt64(1)
+	e.EncodeTypeString("two")
+	e.EncodeTypeObject(&testObjectEncoder{})
+	e.EncodeTypeArray(&testArrayEncoder{})
+	e.EncodeTypeAny([]int{3, 4})
+	e.EncodeTypeAny(make(chan int))
+	e.EncodeTypeDuration(time.Millisecond)
+	return nil
+}
+
+type failingTestObject struct{}
+
+func (failingTestObject) EncodeLogfObject(e FieldEncoder) error {
+	e.EncodeFieldInt64("n", 1)
+	return errors.New("half")
+}
+
+// TestTextEncoderNestedGolden pins the JSON rendering of nested values in
+// text output: Object, Array and Any at field level, in arrays, inside
+// objects, through the TypeEncoder a caller encoder receives, and the
+// error paths of each.
+func TestTextEncoderNestedGolden(t *testing.T) {
+	caller := func(_ uintptr, te TypeEncoder) {
+		te.EncodeTypeObject(&testObjectEncoder{})
+		te.EncodeTypeArray(&testArrayEncoder{})
+		te.EncodeTypeAny(map[string]bool{"k": true})
+	}
+	timeUTC := func(t time.Time, te TypeEncoder) {
+		te.EncodeTypeString(t.UTC().Format(time.RFC3339))
+	}
+	enc := Text().NoColor().DisableTime().DisableLevel().EncodeCaller(caller).EncodeTime(timeUTC).Build()
+
+	testCases := []struct {
+		name   string
+		entry  Entry
+		golden string
+	}{
+		{
+			"Object",
+			Entry{Fields: []Field{Object("o", nestedTestObject{}), Int("after", 1)}},
+			`› o={"s":"a \"q\"","d":"1s","t":"1980-02-21T16:53:20Z","err":"boom","inner":{"username":"username","code":42},"arr":[1,"two",{"username":"username","code":42},[42],[3,4],"<logf: json: unsupported type: chan int>","1ms"],"m":{"a":1,"b":2},"ss":["x","y"]} after=1` + "\n",
+		},
+		{
+			"Array",
+			Entry{Fields: []Field{Array("a", nestedTestArray{}), Int("after", 1)}},
+			`› a=[1,"two",{"username":"username","code":42},[42],[3,4],"<logf: json: unsupported type: chan int>","1ms"] after=1` + "\n",
+		},
+		{
+			"AnyMap",
+			Entry{Fields: []Field{Any("m", map[string]interface{}{"z": []int{1}, "a": map[string]int{"x": 1}}), Int("after", 1)}},
+			`› m={"a":{"x":1},"z":[1]} after=1` + "\n",
+		},
+		{
+			"AnyStruct",
+			Entry{Fields: []Field{Any("s", struct {
+				A int
+				B []string `json:"b"`
+			}{1, []string{"x"}}), Int("after", 1)}},
+			`› s={"A":1,"b":["x"]} after=1` + "\n",
+		},
+		{
+			"AnyError",
+			Entry{Fields: []Field{Int("before", 1), Any("ch", make(chan int)), Int("after", 1)}},
+			`› before=1 chError="json: unsupported type: chan int" after=1` + "\n",
+		},
+		{
+			"ObjectError",
+			Entry{Fields: []Field{Object("o", failingTestObject{}), Int("after", 1)}},
+			`› o={"n":1} oError=half after=1` + "\n",
+		},
+		{
+			"Consecutive",
+			Entry{Fields: []Field{Object("o1", &testObjectEncoder{}), Object("o2", &testObjectEncoder{}), Array("a1", &testArrayEncoder{}), Array("a2", &testArrayEncoder{})}},
+			`› o1={"username":"username","code":42} o2={"username":"username","code":42} a1=[42] a2=[42]` + "\n",
+		},
+		{
+			"InGroup",
+			Entry{Fields: []Field{Group("g", Object("o", &testObjectEncoder{}), Any("m", map[string]int{"k": 1}))}},
+			`› g.o={"username":"username","code":42} g.m={"k":1}` + "\n",
+		},
+		{
+			"Caller",
+			Entry{CallerPC: CallerPC(0), Fields: []Field{Int("n", 1)}},
+			`› n=1 → {"username":"username","code":42}[42]{"k":true}` + "\n",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, e := range []Encoder{enc, enc.Clone()} {
+				b, err := e.Encode(tc.entry)
+				require.NoError(t, err)
+				assert.Equal(t, tc.golden, b.String())
+				b.Free()
+			}
+		})
+	}
+}
+
+type customEncodersObject struct{}
+
+func (customEncodersObject) EncodeLogfObject(e FieldEncoder) error {
+	e.EncodeFieldDuration("d", time.Second)
+	e.EncodeFieldError("err", errors.New("boom"))
+	e.EncodeFieldArray("arr", customEncodersArray{})
+	e.EncodeFieldAny("any", map[string]time.Duration{"d": time.Second})
+	return nil
+}
+
+type customEncodersArray struct{}
+
+func (customEncodersArray) EncodeLogfArray(e TypeEncoder) error {
+	e.EncodeTypeDuration(time.Millisecond)
+	e.EncodeTypeDurations([]time.Duration{time.Second})
+	e.EncodeTypeObject(customErrorObject{})
+	return nil
+}
+
+type customErrorObject struct{}
+
+func (customErrorObject) EncodeLogfObject(e FieldEncoder) error {
+	e.EncodeFieldError("e", errors.New("inner"))
+	return nil
+}
+
+// TestTextEncoderNestedCustomEncoders pins that the duration and error
+// encoders configured on the text encoder also format durations and errors
+// inside nested objects and arrays. Maps passed through Any go through
+// encoding/json, which does not use them.
+func TestTextEncoderNestedCustomEncoders(t *testing.T) {
+	duration := func(d time.Duration, te TypeEncoder) {
+		te.EncodeTypeString("DUR<" + d.String() + ">")
+	}
+	errEnc := func(k string, err error, fe FieldEncoder) {
+		fe.EncodeFieldString(k+"_msg", "ERR<"+err.Error()+">")
+		fe.EncodeFieldInt64(k+"_len", int64(len(err.Error())))
+	}
+	enc := Text().NoColor().DisableTime().DisableLevel().
+		EncodeDuration(duration).EncodeError(errEnc).Build()
+
+	testCases := []struct {
+		name   string
+		entry  Entry
+		golden string
+	}{
+		{
+			"Object",
+			Entry{Fields: []Field{Object("o", customEncodersObject{})}},
+			`› o={"d":"DUR<1s>","err_msg":"ERR<boom>","err_len":4,"arr":["DUR<1ms>",["DUR<1s>"],{"e_msg":"ERR<inner>","e_len":5}],"any":{"d":1000000000}}` + "\n",
+		},
+		{
+			"Array",
+			Entry{Fields: []Field{Array("a", customEncodersArray{})}},
+			`› a=["DUR<1ms>",["DUR<1s>"],{"e_msg":"ERR<inner>","e_len":5}]` + "\n",
+		},
+		{
+			"Any",
+			Entry{Fields: []Field{Any("m", map[string]time.Duration{"d": time.Second})}},
+			`› m={"d":1000000000}` + "\n",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, e := range []Encoder{enc, enc.Clone()} {
+				b, err := e.Encode(tc.entry)
+				require.NoError(t, err)
+				assert.Equal(t, tc.golden, b.String())
+				b.Free()
+			}
+		})
+	}
 }

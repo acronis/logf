@@ -118,9 +118,9 @@ type FieldEncoder interface {
 }
 
 // TypeEncoderFactory creates a TypeEncoder that writes into the given Buffer.
-// This lets one encoder borrow another encoder's formatting — for example,
-// the text encoder uses the JSON encoder's TypeEncoderFactory to render
-// nested objects and arrays in JSON syntax within otherwise plain-text output.
+// The JSON and text encoders implement it, so their value formatting can be
+// used to write into a buffer they do not own. The returned TypeEncoder keeps
+// the buffer, so it must not be used by two goroutines at the same time.
 type TypeEncoderFactory interface {
 	TypeEncoder(*Buffer) TypeEncoder
 }
